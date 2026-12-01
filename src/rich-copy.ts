@@ -1,7 +1,7 @@
 import { Fragment, Slice, type Node as RichNode, type Schema } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as RichView } from '@milkdown/kit/prose/view';
-import { selectionSourceMarkers } from './inline-source-view';
+import { selectionSourceMarkers, visibleText } from './inline-source-view';
 import { applyClipboardStyles, collectReferenceDefinitions, renderMarkdownDom, type ReferenceDefinitions } from './render-markdown';
 
 /** Carries ProseMirror's original lossless slice HTML for internal Croquill paste. */
@@ -91,7 +91,7 @@ function unwrapOpenSingleBlock(slice: Slice): Fragment {
 function renderCellContent(doc: Document, cell: RichNode, schema: Schema,
   writeRichBody: (doc: RichNode) => string, referenceDefinitions: ReferenceDefinitions): Node[] {
   const tempDoc = schema.topNodeType.createAndFill(null, cell.content);
-  if (!tempDoc) return [doc.createTextNode(cell.textContent)];
+  if (!tempDoc) return [doc.createTextNode(visibleText(cell.textContent))];
   const md = writeRichBody(tempDoc);
   const holder = doc.createElement('div');
   renderMarkdownDom(doc, holder, md, { forCopy: true, referenceDefinitions });
@@ -153,7 +153,7 @@ export function buildRichClipboardHtml(view: RichView, slice: Slice,
       if (single) renderMarkdownDom(doc, container, writeRichBody(single), { forCopy: true, referenceDefinitions });
       else {
         const p = doc.createElement('p');
-        p.textContent = block.textContent;
+        p.textContent = visibleText(block.textContent, block.type.name === 'heading');
         container.append(p);
       }
     }
@@ -191,9 +191,14 @@ export function handleRichCopyCut(view: RichView, event: ClipboardEvent,
   if (view.composing || view.state.selection.empty || !event.clipboardData) return false;
   if (event.target instanceof Element && event.target.closest('textarea, input, .cm-editor, .croquill-html-source')) return false;
   const data = event.clipboardData;
-  const slice = view.state.selection.content();
-  const { dom: originalDom, text: plainText } = view.serializeForClipboard(slice);
-  const richHtml = buildRichClipboardHtml(view, slice, writeRichBody, fullMarkdown);
+  let originalDom: HTMLElement, plainText: string, richHtml: string;
+  try {
+    const slice = view.state.selection.content();
+    ({ dom: originalDom, text: plainText } = view.serializeForClipboard(slice));
+    richHtml = buildRichClipboardHtml(view, slice, writeRichBody, fullMarkdown);
+  } catch {
+    return false;
+  }
   event.preventDefault();
   data.clearData();
   data.setData('text/html', richHtml);

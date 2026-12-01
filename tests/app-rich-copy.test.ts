@@ -146,10 +146,12 @@ describe('formatted clipboard copy and cut through the real app', () => {
         h1Id: box.querySelector('h1')?.getAttribute('id') ?? null,
         strongCount: box.querySelectorAll('strong').length,
         emCount: box.querySelectorAll('em').length,
-        delText: box.querySelector('del')?.textContent ?? null,
+        sText: box.querySelector('s')?.textContent ?? null,
+        delCount: box.querySelectorAll('del').length,
+        markCount: box.querySelectorAll('mark').length,
         inlineCodeStyle: Array.from(box.querySelectorAll('code')).find(c => !c.closest('pre'))?.getAttribute('style') ?? '',
         preStyle: box.querySelector('pre')?.getAttribute('style') ?? '',
-        markStyle: box.querySelector('mark')?.getAttribute('style') ?? '',
+        highlightStyle: Array.from(box.querySelectorAll('span')).find(s => s.textContent === '高亮')?.getAttribute('style') ?? '',
         hrefs: Array.from(box.querySelectorAll('a')).map(a => a.getAttribute('href')),
         spanStyle: Array.from(box.querySelectorAll('span')).find(s => s.textContent === '红字')?.getAttribute('style') ?? '',
         thStyle: box.querySelector('th')?.getAttribute('style') ?? '',
@@ -172,7 +174,9 @@ describe('formatted clipboard copy and cut through the real app', () => {
     expect(parsed.h1Id).toBeNull();
     expect(parsed.strongCount).toBeGreaterThanOrEqual(2);
     expect(parsed.emCount).toBeGreaterThanOrEqual(2);
-    expect(parsed.delText).toBe('删除');
+    expect(parsed.sText).toBe('删除');
+    expect(parsed.delCount).toBe(0);
+    expect(parsed.markCount).toBe(0);
     expect(parsed.hrefs).toEqual(['https://a.com', 'https://b.com', 'https://c.com']);
     expect(parsed.spanStyle).toContain('color: red');
     expect(parsed.text).toContain('*转义*');
@@ -193,7 +197,8 @@ describe('formatted clipboard copy and cut through the real app', () => {
     expect(parsed.inlineCodeStyle).toContain('#f7f7f7');
     expect(parsed.preStyle).toMatch(/monospace/i);
     expect(parsed.preStyle).toContain('#f8f8f8');
-    expect(parsed.markStyle).toContain('#fff3a3');
+    expect(parsed.highlightStyle).toContain('background-color: #fff3a3');
+    expect(parsed.highlightStyle).toContain('color: #333333');
     expect(parsed.thStyle).toContain('1px solid #dfe2e5');
     expect(parsed.thStyle).toContain('font-weight: 700');
     expect(parsed.tdStyle).toContain('1px solid #dfe2e5');
@@ -289,6 +294,40 @@ describe('formatted clipboard copy and cut through the real app', () => {
     await selectRange('格二', 0, '格二', 1);
     clip = await dispatchClipboard('copy');
     expect(clip.html).toBe('<strong>格</strong>');
+  });
+
+  it('keeps footnote references as <sup> instead of literal [^label] on partial copy', async () => {
+    await open('甲 脚注[^1] 乙\n\n[^1]: 内容\n');
+    await page.evaluate(() => {
+      const v = (window as any).fileApp.surface.richView();
+      const first = v.state.doc.firstChild;
+      const BaseSelection = Object.getPrototypeOf(v.state.selection.constructor);
+      v.dispatch(v.state.tr.setSelection(BaseSelection.fromJSON(v.state.doc, { type: 'text', anchor: 0, head: first.nodeSize })));
+      v.focus();
+    });
+    let clip = await dispatchClipboard('copy');
+    expect(clip.html).toBe('<p>甲 脚注<sup>1</sup> 乙</p>');
+    expect(clip.html).not.toContain('[^');
+    expect(clip.html).not.toContain(']');
+
+    await page.evaluate(() => {
+      const v = (window as any).fileApp.surface.richView();
+      let fromPos = -1, toPos = -1;
+      v.state.doc.descendants((node: any, pos: number) => {
+        if (fromPos < 0 && node.isText) {
+          const idx = (node.text as string).indexOf('脚注');
+          if (idx >= 0) fromPos = pos + idx;
+        }
+        if (toPos < 0 && node.type.name === 'footnote_reference') {
+          toPos = pos + node.nodeSize;
+        }
+      });
+      const BaseSelection = Object.getPrototypeOf(v.state.selection.constructor);
+      v.dispatch(v.state.tr.setSelection(BaseSelection.fromJSON(v.state.doc, { type: 'text', anchor: fromPos, head: toPos })));
+      v.focus();
+    });
+    clip = await dispatchClipboard('copy');
+    expect(clip.html).toBe('脚注<sup>1</sup>');
   });
 
   it('resolves reference links inside table cells from definitions outside the table', async () => {

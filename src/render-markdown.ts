@@ -98,8 +98,23 @@ export function applyClipboardStyles(container: HTMLElement): void {
     if (code.closest('pre')) continue;
     code.setAttribute('style', `font-family: ${CODE_FONT}; font-size: 0.88em; padding: 0.14em 0.35em; background-color: #f7f7f7; border: 1px solid #e8e9eb; border-radius: 3px; color: #333333;`);
   }
-  for (const mark of container.querySelectorAll<HTMLElement>('mark')) {
-    mark.setAttribute('style', 'background-color: #fff3a3; color: #333333;');
+  for (const del of Array.from(container.querySelectorAll<HTMLElement>('del')).reverse()) {
+    const s = container.ownerDocument.createElement('s');
+    if (del.title) s.title = del.title;
+    const existing = del.getAttribute('style');
+    if (existing) s.setAttribute('style', existing);
+    s.append(...Array.from(del.childNodes));
+    del.replaceWith(s);
+  }
+  for (const mark of Array.from(container.querySelectorAll<HTMLElement>('mark')).reverse()) {
+    const span = container.ownerDocument.createElement('span');
+    if (mark.title) span.title = mark.title;
+    const existing = mark.getAttribute('style');
+    if (existing) span.setAttribute('style', existing);
+    if (!span.style.backgroundColor) span.style.backgroundColor = '#fff3a3';
+    if (!span.style.color) span.style.color = '#333333';
+    span.append(...Array.from(mark.childNodes));
+    mark.replaceWith(span);
   }
   const tables = container.tagName === 'TABLE'
     ? [container, ...Array.from(container.querySelectorAll<HTMLElement>('table'))]
@@ -192,10 +207,15 @@ export function renderMarkdownDom(doc: Document, container: HTMLElement, markdow
       if (html.height) img.style.height = html.height;
       return img;
     }
-    const tags = { strong: 'strong', em: 'em', strike: 'del', code: 'code', highlight: 'mark' };
-    const el = span.href !== undefined ? link(span.href) : element(html?.tag ?? tags[span.kind as keyof typeof tags] ?? 'span');
+    const tags = { strong: 'strong', em: 'em', strike: forCopy ? 's' : 'del', code: 'code', highlight: forCopy ? 'span' : 'mark' };
+    const rawTag = html?.tag ?? tags[span.kind as keyof typeof tags] ?? 'span';
+    const tag = forCopy && rawTag === 'del' ? 's' : forCopy && rawTag === 'mark' ? 'span' : rawTag;
+    const el = span.href !== undefined ? link(span.href) : element(tag);
     if (span.title || html?.title) el.title = span.title || html!.title!;
     if (html?.styles) el.style.cssText = inlineHtmlStyle(html.styles);
+    if (forCopy && (span.kind === 'highlight' || rawTag === 'mark')) {
+      el.setAttribute('style', 'background-color: #fff3a3; color: #333333;');
+    }
     return el;
   }
   function appendTextChunk(target: HTMLElement, chunk: string) {
@@ -414,8 +434,10 @@ export function renderMarkdownDom(doc: Document, container: HTMLElement, markdow
       if (target) a.setAttribute('href', '#' + encodeURIComponent(target));
     }
   }
-  for (const entry of notes.values()) if (!entry.target) {
-    for (const sup of entry.refs) sup.replaceWith('[^' + sup.textContent + ']');
+  if (!forCopy) {
+    for (const entry of notes.values()) if (!entry.target) {
+      for (const sup of entry.refs) sup.replaceWith('[^' + sup.textContent + ']');
+    }
   }
   if (!forCopy) {
     for (const h of container.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')) {
