@@ -86,6 +86,20 @@ const ALERT_TITLES: Record<AlertType, string> = {
 
 const CODE_FONT = "'Cascadia Code', Consolas, monospace";
 
+/** Word reads <del>/<ins> as tracked deletions/insertions; copy them as plain strikethrough/underline. */
+const WORD_SAFE_TAGS: Record<string, string> = { del: 's', ins: 'u', mark: 'span' };
+
+function renameForWord(container: HTMLElement, from: string, to: string): void {
+  for (const old of Array.from(container.querySelectorAll<HTMLElement>(from)).reverse()) {
+    const next = container.ownerDocument.createElement(to);
+    if (old.title) next.title = old.title;
+    const existing = old.getAttribute('style');
+    if (existing) next.setAttribute('style', existing);
+    next.append(...Array.from(old.childNodes));
+    old.replaceWith(next);
+  }
+}
+
 /** Apply light-theme inline styles required when pasting into Word, WeChat, or mail clients. */
 export function applyClipboardStyles(container: HTMLElement): void {
   for (const pre of container.querySelectorAll<HTMLElement>('pre')) {
@@ -98,14 +112,8 @@ export function applyClipboardStyles(container: HTMLElement): void {
     if (code.closest('pre')) continue;
     code.setAttribute('style', `font-family: ${CODE_FONT}; font-size: 0.88em; padding: 0.14em 0.35em; background-color: #f7f7f7; border: 1px solid #e8e9eb; border-radius: 3px; color: #333333;`);
   }
-  for (const del of Array.from(container.querySelectorAll<HTMLElement>('del')).reverse()) {
-    const s = container.ownerDocument.createElement('s');
-    if (del.title) s.title = del.title;
-    const existing = del.getAttribute('style');
-    if (existing) s.setAttribute('style', existing);
-    s.append(...Array.from(del.childNodes));
-    del.replaceWith(s);
-  }
+  renameForWord(container, 'del', 's');
+  renameForWord(container, 'ins', 'u');
   for (const mark of Array.from(container.querySelectorAll<HTMLElement>('mark')).reverse()) {
     const span = container.ownerDocument.createElement('span');
     if (mark.title) span.title = mark.title;
@@ -209,7 +217,7 @@ export function renderMarkdownDom(doc: Document, container: HTMLElement, markdow
     }
     const tags = { strong: 'strong', em: 'em', strike: forCopy ? 's' : 'del', code: 'code', highlight: forCopy ? 'span' : 'mark' };
     const rawTag = html?.tag ?? tags[span.kind as keyof typeof tags] ?? 'span';
-    const tag = forCopy && rawTag === 'del' ? 's' : forCopy && rawTag === 'mark' ? 'span' : rawTag;
+    const tag = forCopy ? WORD_SAFE_TAGS[rawTag] ?? rawTag : rawTag;
     const el = span.href !== undefined ? link(span.href) : element(tag);
     if (span.title || html?.title) el.title = span.title || html!.title!;
     if (html?.styles) el.style.cssText = inlineHtmlStyle(html.styles);

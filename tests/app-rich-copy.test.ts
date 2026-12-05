@@ -330,6 +330,30 @@ describe('formatted clipboard copy and cut through the real app', () => {
     expect(clip.html).toBe('脚注<sup>1</sup>');
   });
 
+  it('writes Word-safe <u>, <s> and highlight <span> for raw <ins>, <del> and <mark> in inline and block HTML', async () => {
+    await open('甲 <ins>插入</ins> <del>原删</del> <mark>原亮</mark> 乙\n');
+    await selectAllDoc();
+    let clip = await dispatchClipboard('copy');
+    expect(clip.html).toBe('<p>甲 <u>插入</u> <s>原删</s> <span style="background-color: #fff3a3; color: #333333;">原亮</span> 乙</p>');
+
+    await open('<div><ins>块插</ins> <del>块删</del> <mark>块亮</mark></div>\n');
+    await selectAllDoc();
+    clip = await dispatchClipboard('copy');
+    const block = await page.evaluate(html => {
+      const box = document.createElement('div');
+      box.innerHTML = html;
+      return {
+        uText: box.querySelector('u')?.textContent ?? null,
+        sText: box.querySelector('s')?.textContent ?? null,
+        insCount: box.querySelectorAll('ins').length,
+        delCount: box.querySelectorAll('del').length,
+        markCount: box.querySelectorAll('mark').length,
+        highlightBg: Array.from(box.querySelectorAll('span')).find(s => s.textContent === '块亮')?.style.backgroundColor ?? '',
+      };
+    }, clip.html);
+    expect(block).toEqual({ uText: '块插', sText: '块删', insCount: 0, delCount: 0, markCount: 0, highlightBg: 'rgb(255, 243, 163)' });
+  });
+
   it('resolves reference links inside table cells from definitions outside the table', async () => {
     await open('| 列头一 | 列头二 |\n| --- | --- |\n| 占位 | 格二 |\n\n<div>\n\n[r]: https://r.com\n\n</div>\n');
     expect(await page.evaluate(() => (window as any).fileApp.surface.mode)).toBe('rich');
