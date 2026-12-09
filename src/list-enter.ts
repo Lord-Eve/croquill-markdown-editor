@@ -61,9 +61,9 @@ export function numberLike(number: number, digits: string): string {
   return digits.length > 1 && digits.startsWith('0') ? String(number).padStart(digits.length, '0') : String(number);
 }
 
-/** Numbers for a list after items were inserted, following the list's own style:
- * consecutive lists stay consecutive from their first number, lists that repeat one
- * number keep repeating it, and otherwise a new item takes the previous number plus one.
+/** Numbers for a list after items were inserted, as Typora numbers them: when every item
+ * has the same number (a single item included), new items repeat it; otherwise the whole
+ * list is renumbered consecutively from its first number.
  * `map[i]` is the old index of new item i, or undefined for an inserted item.
  * Returns null unless the change only inserts items. */
 export function insertedItemNumbers(oldNumbers: number[], map: (number | undefined)[]): number[] | null {
@@ -73,11 +73,6 @@ export function insertedItemNumbers(oldNumbers: number[], map: (number | undefin
   const matched = olds.filter((index): index is number => index !== undefined);
   if (matched.length !== oldNumbers.length || matched.some((index, i) => index !== i)) return null;
   const first = oldNumbers[0];
-  const consecutive = oldNumbers.every((number, i) => number === first + i);
-  const same = oldNumbers.length > 1 && oldNumbers.every(number => number === first);
-  if (consecutive) return olds.map((_, i) => first + i);
-  if (same) return olds.map(() => first);
-  const result: number[] = [];
-  olds.forEach((old, i) => result.push(old !== undefined ? oldNumbers[old] : i === 0 ? first : result[i - 1] + 1));
-  return result;
+  const same = oldNumbers.every(number => number === first);
+  return olds.map((_, i) => same ? first : first + i);
 }

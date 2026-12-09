@@ -8,12 +8,14 @@ import { insertedItemNumbers, numberLike } from '../src/list-enter';
 
 describe('numbers for items inserted into an ordered list', () => {
   it.each([
-    ['consecutive, new last item', [1], [0, undefined], [1, 2]],
+    ['a single item repeats its number', [1], [0, undefined], [1, 1]],
+    ['a single item 3 repeats 3', [3], [0, undefined], [3, 3]],
+    ['one number repeated', [1, 1], [0, undefined, 1], [1, 1, 1]],
     ['consecutive, new middle item', [1, 2, 3], [0, undefined, 1, 2], [1, 2, 3, 4]],
     ['consecutive, new first item', [3, 4], [undefined, 0, 1], [3, 4, 5]],
-    ['one number repeated', [1, 1], [0, undefined, 1], [1, 1, 1]],
-    ['irregular', [1, 5], [0, undefined, 1], [1, 2, 5]],
-    ['irregular, new first item', [4, 2], [undefined, 0, 1], [4, 4, 2]],
+    ['irregular: renumbered from the first number', [1, 5], [0, undefined, 1], [1, 2, 3]],
+    ['partly repeated: renumbered from the first number', [2, 2, 3], [0, undefined, 1, 2], [2, 3, 4, 5]],
+    ['irregular, new first item', [4, 2], [undefined, 0, 1], [4, 5, 6]],
     ['two digits', [8, 9], [0, undefined, 1], [8, 9, 10]],
   ] as [string, number[], (number | undefined)[], number[]][])('%s', (_name, old, map, expected) => {
     expect(insertedItemNumbers(old, map)).toEqual(expected);
@@ -112,16 +114,19 @@ describe('Enter in ordered lists and Shift+Enter in quotes through the real app'
     expect(await text()).toBe(afterType);
   }
 
-  // Work order 15, section 4 A: [original, text before the caret, typed, after Enter, after typing].
+  // Work order 15 (revision 1), section 4 A: [original, text before the caret, typed, after Enter, after typing].
   const orderedCases: [string, string, string, string, string][] = [
-    ['1. 甲\n', '甲', '乙', '1. 甲\n2. \n', '1. 甲\n2. 乙\n'],
+    ['1. 甲\n', '甲', '乙', '1. 甲\n1. \n', '1. 甲\n1. 乙\n'],
+    ['3. 甲\n', '甲', '乙', '3. 甲\n3. \n', '3. 甲\n3. 乙\n'],
+    ['1) 甲\n', '甲', '乙', '1) 甲\n1) \n', '1) 甲\n1) 乙\n'],
     ['1. 甲\n2. 乙\n3. 丙\n', '甲', '丁', '1. 甲\n2. \n3. 乙\n4. 丙\n', '1. 甲\n2. 丁\n3. 乙\n4. 丙\n'],
     ['1. 甲\n1. 乙\n', '甲', '丁', '1. 甲\n1. \n1. 乙\n', '1. 甲\n1. 丁\n1. 乙\n'],
-    ['1. 甲\n5. 乙\n', '甲', '丁', '1. 甲\n2. \n5. 乙\n', '1. 甲\n2. 丁\n5. 乙\n'],
+    ['1. 甲\n5. 乙\n', '甲', '丁', '1. 甲\n2. \n3. 乙\n', '1. 甲\n2. 丁\n3. 乙\n'],
+    ['2. 甲\n2. 乙\n3. 丙\n', '甲', '丁', '2. 甲\n3. \n4. 乙\n5. 丙\n', '2. 甲\n3. 丁\n4. 乙\n5. 丙\n'],
     ['1) 甲\n2) 乙\n', '甲', '丁', '1) 甲\n2) \n3) 乙\n', '1) 甲\n2) 丁\n3) 乙\n'],
     ['1. 甲乙\n2. 丙\n', '甲', '丁', '1. 甲\n2. 乙\n3. 丙\n', '1. 甲\n2. 丁乙\n3. 丙\n'],
     ['1. 甲\n\n2. 乙\n', '甲', '丙', '1. 甲\n\n2. \n\n3. 乙\n', '1. 甲\n\n2. 丙\n\n3. 乙\n'],
-    ['1. 甲\n   1. 乙\n2. 丙\n', '乙', '丁', '1. 甲\n   1. 乙\n   2. \n2. 丙\n', '1. 甲\n   1. 乙\n   2. 丁\n2. 丙\n'],
+    ['1. 甲\n   1. 乙\n2. 丙\n', '乙', '丁', '1. 甲\n   1. 乙\n   1. \n2. 丙\n', '1. 甲\n   1. 乙\n   1. 丁\n2. 丙\n'],
     ['8. 甲\n9. 乙\n', '甲', '丁', '8. 甲\n9. \n10. 乙\n', '8. 甲\n9. 丁\n10. 乙\n'],
     // Section 5.2: task items, a list inside a quote, CRLF.
     ['1. [ ] 甲\n2. [ ] 乙\n', '甲', '丁', '1. [ ] 甲\n2. [ ] <br />\n3. [ ] 乙\n', '1. [ ] 甲\n2. [ ] 丁\n3. [ ] 乙\n'],
