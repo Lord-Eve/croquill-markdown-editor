@@ -46,11 +46,19 @@ export function splitOrderedListItem(view: EditorView): boolean {
   });
 }
 
-const MARKER = /^(\d{1,9})([.)])/;
+const MARKER = /^(\d{1,9})([.)])([ \t]*)/;
 
-export function orderedMarker(source: string): { number: number; delimiter: string; length: number } | null {
+/** An ordered list marker at the start of `source`; `length` excludes the spaces after it. */
+export function orderedMarker(source: string): { number: number; digits: string; delimiter: string; length: number; spacing: string } | null {
   const match = MARKER.exec(source);
-  return match ? { number: Number(match[1]), delimiter: match[2], length: match[0].length } : null;
+  return match ? { number: Number(match[1]), digits: match[1], delimiter: match[2], length: match[1].length + 1, spacing: match[3] } : null;
+}
+
+/** Write `number` in the style of `digits`: unchanged numbers keep their exact digits,
+ * zero-padded numbers (`003`) keep their width. */
+export function numberLike(number: number, digits: string): string {
+  if (Number(digits) === number) return digits;
+  return digits.length > 1 && digits.startsWith('0') ? String(number).padStart(digits.length, '0') : String(number);
 }
 
 /** Numbers for a list after items were inserted, following the list's own style:

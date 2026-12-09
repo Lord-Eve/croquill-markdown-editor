@@ -1,6 +1,6 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { hasEquivalentMarkdownStructure, markdownNodeSignature, parseMarkdownAst, splitFrontmatter } from './fidelity';
-import { insertedItemNumbers, orderedMarker } from './list-enter';
+import { insertedItemNumbers, numberLike, orderedMarker } from './list-enter';
 
 interface SourceNode {
   type: string;
@@ -420,9 +420,10 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     }
     if (a.type === 'listItem' && left?.length && !right?.length) return old.body.slice(start(a), start(left[0]));
     if (a.type === 'listItem' && !left?.length && right?.length) {
-      // Typing into an empty ordered item keeps its number and `.` or `)`.
+      // Typing into an empty ordered item keeps its number, `.` or `)` and the spaces after it.
       const marker = orderedMarker(raw), written = fresh(b), writtenMarker = orderedMarker(written);
-      if (marker && writtenMarker) return raw.slice(0, marker.length) + written.slice(writtenMarker.length);
+      if (marker && writtenMarker) return raw.slice(0, marker.length) + (marker.spacing || writtenMarker.spacing) +
+        written.slice(writtenMarker.length + writtenMarker.spacing.length);
     }
     if (!left?.length || !right?.length) return fresh(b);
     // Keep syntax only while its attributes (e.g. heading level or checkbox) agree.
@@ -467,7 +468,8 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     const item = (text: string, i: number) => {
       const marker = numbering && orderedMarker(text);
       if (!numbering || !marker) return text;
-      return numbering.numbers[i] + (map[i] === undefined ? numbering.delimiter : marker.delimiter) + text.slice(marker.length);
+      return numberLike(numbering.numbers[i], marker.digits) + (map[i] === undefined ? numbering.delimiter : marker.delimiter) +
+        text.slice(marker.length);
     };
     for (let i = 0; i < right.length; i++) {
       const at = map[i];

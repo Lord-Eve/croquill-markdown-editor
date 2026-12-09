@@ -4,7 +4,7 @@ import type { ViteDevServer } from 'vite';
 import { createTestServer } from './server';
 import { launchTestBrowser } from './browser';
 import { currentFile, focusApp, openFileApp } from './app-files-fixture';
-import { insertedItemNumbers } from '../src/list-enter';
+import { insertedItemNumbers, numberLike } from '../src/list-enter';
 
 describe('numbers for items inserted into an ordered list', () => {
   it.each([
@@ -30,6 +30,11 @@ describe('numbers for items inserted into an ordered list', () => {
     expect(insertedItemNumbers([1, 2], [1, undefined, 0])).toBeNull();
     expect(insertedItemNumbers([1, 2], [0, 1])).toBeNull();
   });
+
+  it.each([[2, '1', '2'], [10, '9', '10'], [3, '003', '003'], [5, '004', '005'], [100, '099', '100'], [7, '7', '7']] as const)(
+    'writes %i in the style of %s', (number, digits, expected) => {
+      expect(numberLike(number, digits)).toBe(expected);
+    });
 });
 
 describe('Enter in ordered lists and Shift+Enter in quotes through the real app', () => {
