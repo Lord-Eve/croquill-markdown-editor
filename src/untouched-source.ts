@@ -1,11 +1,18 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { hasEquivalentMarkdownStructure, markdownNodeSignature, parseMarkdownAst, splitFrontmatter } from './fidelity';
+import { insertedItemNumbers, orderedMarker } from './list-enter';
 
 interface SourceNode {
   type: string;
   value?: string;
+  ordered?: boolean | null;
   children?: SourceNode[];
   position?: { start: { offset?: number }; end: { offset?: number } };
+}
+
+export interface PreserveOptions {
+  /** Number items newly inserted into ordered lists by the list's own style (Enter in a list). */
+  numberInsertedListItems?: boolean;
 }
 
 const start = (node: SourceNode) => node.position!.start.offset!;
@@ -23,12 +30,19 @@ function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   return a.sameMarkup(b);
 }
 
+/** The paragraph writer (src/html-break.ts) stores some editor line breaks as `<br />` or as a
+ * Markdown hard break. Reopened, they keep the line break but carry that spelling. */
+function writtenBreak(parsed: RichNode, edited: RichNode): boolean {
+  return parsed.type.name === 'hardbreak' && edited.type === parsed.type && !edited.attrs.croquillHtmlBreak &&
+    (parsed.attrs.croquillHtmlBreak === '<br />' || !parsed.attrs.isInline && !parsed.attrs.croquillHtmlBreak);
+}
+
 /** Markdown carries neither the generated heading ID nor Crepe's final caret paragraph. */
 export function matchesRichDocument(parsed: RichNode, edited: RichNode): boolean {
   if (parsed.childCount !== edited.childCount && !(edited.childCount === parsed.childCount + 1 &&
       edited.lastChild?.type.name === 'paragraph' && !edited.lastChild.content.size)) return false;
   function same(a: RichNode, b: RichNode): boolean {
-    if (a.eq(b)) return true;
+    if (a.eq(b) || writtenBreak(a, b)) return true;
     // Empty paragraphs serialize as `<br />`, which `parseHtmlBreaks` reparses as a bare-break paragraph.
     if (a.type.name === 'paragraph' && b.type.name === 'paragraph' && b.childCount === 0 && a.childCount === 1 &&
         a.firstChild!.type.name === 'hardbreak' && a.firstChild!.attrs.croquillHtmlBreak === '<br />') return true;
@@ -252,10 +266,12 @@ function renderParagraphEdit(
   const map = correspondence(oldLines.map(normalizeLineContent), newLines.map(normalizeLineContent));
   const parts: string[] = [];
   const eols: string[] = [];
+  let previousOld = 0; // The original line before a new one: where the caret was.
   for (let i = 0; i < newLines.length; i++) {
     const m = map[i];
     const oldLine = m !== undefined ? oldLines[m] : undefined;
     const newLine = newLines[i];
+    if (m !== undefined) previousOld = m;
     if (i === 0) {
       if (oldLine && sameLine(oldLine, newLine)) {
         parts.push(oldLine.content + oldLine.hardBreak);
@@ -270,7 +286,9 @@ function renderParagraphEdit(
       parts.push(oldLine.prefix + newLine.content + (newLine.hardBreak ? (oldLine.hardBreak || newLine.hardBreak) : ''));
       eols.push(oldLine.eol || eol);
     } else {
-      parts.push(newLine.raw);
+      // A new line inside a quote copies the quote markers of the line it was added after.
+      const quote = quoteMarkerPrefix(oldLines, previousOld, quoteDepth);
+      parts.push(quote !== null ? quote + newLine.content + newLine.hardBreak : newLine.raw);
       eols.push(eol);
     }
   }
@@ -371,7 +389,7 @@ function renderSplitParagraphs(
 /** Reuse the previous spelling inside a changed block. Offsets always belong to
  * their own parser input. A table's alignment row lives in the gap after its header. */
 export function preserveUntouchedSource(original: string, serialized: string, before: RichNode, after: RichNode,
-  accept: (markdown: string) => boolean): string {
+  accept: (markdown: string) => boolean, options: PreserveOptions = {}): string {
   if (original === serialized) return serialized;
   const old = splitFrontmatter(original), next = splitFrontmatter(serialized);
   if (old.prefix !== next.prefix) return serialized;
@@ -401,6 +419,11 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       return raw.slice(0, from) + (right?.length ? next.body.slice(start(right[0]), end(right.at(-1)!)) : '') + raw.slice(to);
     }
     if (a.type === 'listItem' && left?.length && !right?.length) return old.body.slice(start(a), start(left[0]));
+    if (a.type === 'listItem' && !left?.length && right?.length) {
+      // Typing into an empty ordered item keeps its number and `.` or `)`.
+      const marker = orderedMarker(raw), written = fresh(b), writtenMarker = orderedMarker(written);
+      if (marker && writtenMarker) return raw.slice(0, marker.length) + written.slice(writtenMarker.length);
+    }
     if (!left?.length || !right?.length) return fresh(b);
     // Keep syntax only while its attributes (e.g. heading level or checkbox) agree.
     if (markdownNodeSignature({ ...a, children: [] }, old.body) !== markdownNodeSignature({ ...b, children: [] }, next.body)) return fresh(b);
@@ -438,6 +461,14 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     };
     let result = old.body.slice(start(a), start(left[0]) - indent(0).length);
     let tail = old.body.slice(end(left.at(-1)!), end(a));
+    const numbering = !wholeBlocksOnly && options.numberInsertedListItems && a.type === 'list' && a.ordered && b.ordered
+      ? listNumbering(left, map) : null;
+    // Only the number changes: the delimiter, spacing and content stay as rendered.
+    const item = (text: string, i: number) => {
+      const marker = numbering && orderedMarker(text);
+      if (!numbering || !marker) return text;
+      return numbering.numbers[i] + (map[i] === undefined ? numbering.delimiter : marker.delimiter) + text.slice(marker.length);
+    };
     for (let i = 0; i < right.length; i++) {
       const at = map[i];
       if (i) {
@@ -485,17 +516,23 @@ export function preserveUntouchedSource(original: string, serialized: string, be
           const marker = old.body.slice(start(prevOld), start(prevOld.children[0]));
           const body = renderParagraphEdit(prevOld.children[splitChildIdx], curNew.children[0], old.body, next.body, nextQuoteDepth, eol, anchorIdx);
           if (body !== null) {
-            result += marker + body + old.body.slice(end(prevOld.children.at(-1)!), end(prevOld));
+            result += item(marker + body + old.body.slice(end(prevOld.children.at(-1)!), end(prevOld)), i);
             continue;
           }
         }
       }
       const template = at ?? (a.type === 'table' || a.type === 'list' ? map[i - 1] ?? 0 : undefined);
       if (at !== undefined) result += indent(at);
-      result += template === undefined ? fresh(right[i]) : render(left[template], right[i],
-        aligned ? oldRich!.child(template) : undefined, aligned ? newRich!.child(i) : undefined, nextQuoteDepth);
+      result += item(template === undefined ? fresh(right[i]) : render(left[template], right[i],
+        aligned ? oldRich!.child(template) : undefined, aligned ? newRich!.child(i) : undefined, nextQuoteDepth), i);
     }
     return result + tail;
+  }
+  function listNumbering(items: SourceNode[], map: (number | undefined)[]) {
+    const markers = items.map(node => orderedMarker(old.body.slice(start(node))));
+    if (markers.some(marker => !marker)) return null;
+    const numbers = insertedItemNumbers(markers.map(marker => marker!.number), map);
+    return numbers && { numbers, delimiter: markers[0]!.delimiter };
   }
   function verified(candidate: string) {
     return candidate === serialized || hasEquivalentMarkdownStructure(candidate, serialized) && accept(candidate);

@@ -35,6 +35,7 @@ import { retainMarkdown, sharedRichParser } from './markdown-ast';
 import { deferredLayout } from './deferred-layout';
 import { indexMarkdown, localMarkdown } from './local-markdown';
 import { matchesRichDocument, preserveUntouchedSource } from './untouched-source';
+import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
 import { preserveTableSource } from './table-source';
 import { configureEmptyListItems, preserveEmptyListSource } from './empty-list';
 import { createInlineRawMarkdown, handleInlineRawKey, hasUnsafeInlineTableContent } from './inline-raw';
@@ -272,6 +273,9 @@ export class MarkdownSurface {
   private unreliableRich?: string;
   private richDefaultNewline = '\n';
   private richContexts = new Map<string, { base: string; origin: RichNode | undefined; originText: string; notice: string | null }>();
+  /** Documents just before an ordered-list Enter and their published source, for an exact undo. */
+  private richEnterSources: { doc: RichNode; text: string }[] = [];
+  private numberListEnter = false;
   private linkHintShown = false;
   private outlineCache?: { raw: string; items: MarkdownOutlineItem[] };
   private cancelModeScrollRestore?: () => void;
@@ -513,7 +517,8 @@ export class MarkdownSurface {
           this.richContextVersion = version;
         }
         const exact = this.richExactSources.size ? this.richExactSources.get(JSON.stringify(document.toJSON())) : undefined;
-        const restored = exact ?? (this.richOriginDocument?.eq(document) ? this.richOriginText : undefined);
+        const restored = exact ?? (this.richOriginDocument?.eq(document) ? this.richOriginText : undefined) ??
+          this.richEnterSources.find(known => known.doc.eq(document))?.text;
         if (restored !== undefined) {
           this.raw = restored;
           this.blockIndex = this.indexPublished(restored, document);
@@ -799,6 +804,26 @@ export class MarkdownSurface {
     });
   }
 
+  /** Enter that adds an ordered list item. The other handlers still run first (inline
+   * markers, a line break at the split point); the stock item split is done here so the
+   * labels change in the same undo step. The new number is written at once, by the
+   * list's own numbering style, and the source before Enter is kept for an exact undo. */
+  private handleOrderedListEnter(view: RichView, event: KeyboardEvent, next: () => boolean): boolean {
+    if (!isOrderedListEnter(view, event)) return next();
+    const before = view.state.doc, text = this.getMarkdown();
+    let handled = next();
+    if (!handled && splitOrderedListItem(view)) {
+      event.preventDefault();
+      handled = true;
+    }
+    if (view.state.doc !== before) {
+      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text }];
+      this.numberListEnter = true;
+      try { this.getMarkdown(); } finally { this.numberListEnter = false; }
+    }
+    return handled;
+  }
+
   private joinIndentedParagraph(view: RichView, event: KeyboardEvent): boolean {
     if (event.key !== 'Backspace' || view.composing || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false;
     const { $from, empty } = view.state.selection;
@@ -839,6 +864,7 @@ export class MarkdownSurface {
   private serializeRich(): string {
     const doc = this.richView().state.doc;
     const parse = (text: string) => this.crepe!.editor.action(ctx => ctx.get(parserCtx)(text));
+    const options = { numberInsertedListItems: this.numberListEnter };
     if (this.richSnapshot && this.blockIndex && !this.forceFullSerialization) {
       const local = localMarkdown(this.blockIndex, this.raw, this.richSnapshot, doc,
         (before, after, old, origin, extensions) => {
@@ -849,7 +875,7 @@ export class MarkdownSurface {
               block?.type.name === 'paragraph' && block.childCount === 1 && block.firstChild?.isText &&
               before.firstChild.textContent === old && /^[\p{L}\p{N} ，。！？、]+$/u.test(block.textContent)) return block.textContent;
           const written = this.serializeRichDocument(after, old, origin);
-          return preserveUntouchedSource(old, preserveInlineEdit(old, before, after, written, extensions), before, after, () => true);
+          return preserveUntouchedSource(old, preserveInlineEdit(old, before, after, written, extensions), before, after, () => true, options);
         },
         parse);
       if (local !== null) return local;
@@ -863,7 +889,7 @@ export class MarkdownSurface {
     if (this.richSnapshot && (this.raw || this.richOriginText || !this.options.isUntitled?.())) {
       const inline = preserveInlineEdit(this.raw, this.richSnapshot, doc, serialized);
       result = inline !== serialized && accepts(inline) ? inline :
-        preserveUntouchedSource(this.raw, serialized, this.richSnapshot, doc, accepts);
+        preserveUntouchedSource(this.raw, serialized, this.richSnapshot, doc, accepts, options);
     }
     this.blockIndex = this.indexPublished(result, doc);
     return result;
@@ -942,7 +968,7 @@ export class MarkdownSurface {
     try {
       if (this.crepe) await this.crepe.destroy();
       this.options.richRoot.replaceChildren();
-      this.richExactSources.clear(); this.richContexts.clear(); this.richContextVersion = '';
+      this.richExactSources.clear(); this.richContexts.clear(); this.richContextVersion = ''; this.richEnterSources = [];
       const parts = splitFrontmatter(this.raw);
       this.richDefaultNewline = /\r\n|\r|\n/.exec(this.raw)?.[0] || '\n';
       this.setOriginText(this.raw);
@@ -1088,7 +1114,7 @@ export class MarkdownSurface {
         },
         props: {
           handleDOMEvents: {
-            keydown: (view, event) => this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event),
+            keydown: (view, event) => this.handleOrderedListEnter(view, event, () => this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event)),
             copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
             cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
             paste: (view, event) => {

@@ -99,6 +99,9 @@ export function configureHtmlBreaks(ctx: Ctx): void {
           // A line containing only leading break tags can open a CommonMark HTML block.
           const firstContent = node.content.content.findIndex(child =>
             child.type.name !== 'hardbreak' && !(child.isText && /^[ \t]+$/.test(child.text!)));
+          // In a quote (or a `> [!NOTE]` alert), an empty line between text lines keeps a
+          // line of its own (`>\`), so no `<br />` is glued to the start of the following line.
+          const quoted = ['blockquote', 'croquillAlert'].includes(String(state.top()?.type));
           for (let index = node.childCount - 1; index >= 0; index--) {
             const child = node.child(index);
             if (child.type.name !== 'hardbreak') { trailing = false; continue; }
@@ -106,7 +109,8 @@ export function configureHtmlBreaks(ctx: Ctx): void {
             const emptyLine = !previous || previous.type.name === 'hardbreak' && !previous.attrs.croquillHtmlBreak;
             if (!trailing && !(child.attrs.isInline && (emptyLine || firstContent === -1 || index < firstContent))) continue;
             if (isBareHtmlBreak(String(child.attrs.croquillHtmlBreak || ''))) continue;
-            content = content.replaceChild(index, child.type.create({ ...child.attrs, isInline: false, croquillHtmlBreak: '<br />' }, null, child.marks));
+            const ownLine = quoted && !trailing && emptyLine && firstContent !== -1 && index > firstContent;
+            content = content.replaceChild(index, child.type.create({ ...child.attrs, isInline: false, croquillHtmlBreak: ownLine ? '' : '<br />' }, null, child.marks));
           }
           if (content === node.content && node.lastChild?.type.name !== 'hardbreak') schema.toMarkdown.runner(state, node);
           else state.openNode('paragraph').next(content).closeNode();
