@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.11.0] - 2026-12-09
+
 ### 变更
 
 - 复制到 Word、微信、邮件时带格式：加粗、斜体、删除线、链接、高亮、代码、表格、引用、标题等都排好版，不再带着 `**`、`[]` 这些标记字符，标题后的 `{#id}` 和作者注释也不会带过去。深色主题下复制出去也是浅色样式。删除线贴进 Word 是普通删除线，不会变成修订。只选了加粗里的几个字，复制出去仍是加粗。贴进记事本得到的仍是 Markdown 原文；在 Croquill 里复制再粘贴，原来的写法逐字不变。剪切同理。
@@ -267,7 +269,7 @@
 - 自动测试：TypeScript 类型检查通过，Vitest 31 项通过
 - 桌面实测（2026-10-27，Windows 11）：输入、保存为中文加空格的文件名、未保存关闭提示（取消 / 保存）、重新打开、源码模式往返编辑、打开含表格 / 代码块 / 图片的示例文档，全部正常
 
-[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.10.0...HEAD
+[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.11.0...HEAD
 [0.2.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Lord-Eve/croquill-markdown-editor/releases/tag/v0.1.0
@@ -280,3 +282,4 @@
 [0.8.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.7.0...v0.8.0
 [0.9.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.8.0...v0.9.0
 [0.10.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.9.0...v0.10.0
+[0.11.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.10.0...v0.11.0
