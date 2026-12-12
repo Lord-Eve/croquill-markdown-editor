@@ -22,6 +22,18 @@ const newline = /\r\n|\r|\n/;
 
 const SPREAD_LIST_TYPES = new Set(['list_item', 'bullet_list', 'ordered_list']);
 
+/** A list item's bullet (`-`, `*`, `+`) or the delimiter after its number (`.`, `)`). */
+function markerCharacter(item: string): string | null {
+  const match = /^(?:([-*+])|\d{1,9}([.)]))(?=[ \t\r\n]|$)/.exec(item);
+  return match ? match[1] ?? match[2] : null;
+}
+
+function withMarkerCharacter(item: string, mark: string): string {
+  return /[.)]/.test(mark)
+    ? item.replace(/^(\d{1,9})[.)](?=[ \t\r\n]|$)/, `$1${mark}`)
+    : item.replace(/^[-*+](?=[ \t\r\n]|$)/, mark);
+}
+
 function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   if (a.type !== b.type) return false;
   if (a.type.name === 'heading') return a.attrs.level === b.attrs.level;
@@ -460,16 +472,29 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       const sampleGap = sequence && left.length > 1 ? gap(Math.min((map[i - 1] ?? 0) + 1, left.length - 1)) : undefined;
       return sampleGap !== undefined && (a.type === 'list' || newlines(sampleGap) >= newlines(nextGap)) ? sampleGap : nextGap;
     };
+    // An empty first sub-item cannot interrupt a paragraph, so the writer puts a blank line
+    // before it. Once that item has text, a tight item (spread false) drops the blank line again.
+    const itemGap = (text: string, i: number) => {
+      const list = right[i];
+      if (newRich?.type.name !== 'list_item' || newRich.attrs.spread !== false || list.type !== 'list' ||
+          !list.children?.[0]?.children?.length) return text;
+      const parts = text.split(/(\r\n|\r|\n)/);
+      if (parts.length < 5 || parts.slice(2, -1).some((part, k) => k % 2 === 0 && !/^[ \t>]*$/.test(part))) return text;
+      return parts[0] + parts[1] + parts.at(-1);
+    };
     let result = old.body.slice(start(a), start(left[0]) - indent(0).length);
     let tail = old.body.slice(end(left.at(-1)!), end(a));
     const numbering = !wholeBlocksOnly && options.numberInsertedListItems && a.type === 'list' && a.ordered && b.ordered
       ? listNumbering(left, map) : null;
+    // One list has one marker character (`-`, `*` or `+`, or the `.` / `)` after a number).
+    // New and rewritten items take the list's own, so the list stays one list.
+    const listMark = a.type === 'list' ? markerCharacter(old.body.slice(start(left[0]))) : null;
     // Only the number changes: the delimiter, spacing and content stay as rendered.
     const item = (text: string, i: number) => {
       const marker = numbering && orderedMarker(text);
-      if (!numbering || !marker) return text;
-      return numberLike(numbering.numbers[i], marker.digits) + (map[i] === undefined ? numbering.delimiter : marker.delimiter) +
-        text.slice(marker.length);
+      const numbered = !numbering || !marker ? text : numberLike(numbering.numbers[i], marker.digits) +
+        (map[i] === undefined ? numbering.delimiter : marker.delimiter) + text.slice(marker.length);
+      return listMark ? withMarkerCharacter(numbered, listMark) : numbered;
     };
     for (let i = 0; i < right.length; i++) {
       const at = map[i];
@@ -478,7 +503,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
           result += left.length > 1 ? gap(1) : tail + eol;
           if (left.length === 1) tail = '';
         } else if (a.type === 'table') result += at !== undefined && at > 1 ? gap(at) : eol;
-        else if (at !== undefined && at > 0) result += gap(at);
+        else if (at !== undefined && at > 0) result += a.type === 'listItem' ? itemGap(gap(at), i) : gap(at);
         else result += insertedGap(i, right[i - 1], right[i]);
       }
       if (!wholeBlocksOnly && at !== undefined && ['root', 'blockquote', 'listItem'].includes(a.type) &&

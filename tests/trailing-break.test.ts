@@ -51,10 +51,18 @@ describe('saving trailing hard breaks', () => {
         surface.richView().state.doc.descendants((node: any) => { if (node.type.name === 'hardbreak' && !node.attrs.isInline) count++; });
         return { saved, switched, reopened: surface.getMarkdown(), count, mode: surface.mode };
       });
-      expect(result.saved).toBe(original.replace('内容' + originalBreak, '内容' + originalBreak + '<br />'.repeat(presses)));
+      // Work order 16 A: in a paragraph, a Shift+Enter that would leave a second empty line at the
+      // end splits the paragraph instead, as official Typora does. A press in the new empty
+      // paragraph is a press at its start and still writes a break.
+      const split = context === 'paragraph' ? ({
+        '|2': { saved: '内容\n', count: 0 },
+        '<BR/>|1': { saved: '内容\n', count: 0 },
+        '<BR/>|2': { saved: '内容\n\n<br />\n', count: 1 },
+      } as Record<string, { saved: string; count: number }>)[originalBreak + '|' + presses] : undefined;
+      expect(result.saved).toBe(split?.saved ?? original.replace('内容' + originalBreak, '内容' + originalBreak + '<br />'.repeat(presses)));
       expect(result.switched).toBe(result.saved);
       expect(result.reopened).toBe(result.saved);
-      expect(result.count).toBe(presses + (originalBreak ? 1 : 0));
+      expect(result.count).toBe(split?.count ?? presses + (originalBreak ? 1 : 0));
       expect(result.mode).toBe('rich');
     }, 30000,
   );

@@ -185,7 +185,9 @@ describe('bare HTML line breaks through the production editor', () => {
       }, original);
       await page.keyboard.press('Shift+Enter');
       const saved = await page.evaluate(() => (window as any).brHarness.save());
-      expect(saved).toBe(prefix + (prefix.startsWith('甲') ? '\n' : '<br />') + '乙\n\n尾\n');
+      // Work order 16 A: after `甲<br />` the caret sits between two lines of text, so Shift+Enter
+      // splits the paragraph there and drops the tag, as official Typora does.
+      expect(saved).toBe(prefix.startsWith('甲') ? '甲\n\n乙\n\n尾\n' : prefix + '<br />乙\n\n尾\n');
       const shape = await page.evaluate(async saved => {
         const h = (window as any).brHarness;
         await h.surface.load(saved);

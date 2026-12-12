@@ -5,7 +5,10 @@ import { hasPlainExtension } from './rendered-source';
 import { matchesRichDocument } from './untouched-source';
 
 interface BlockRange { from: number; to: number; blocked: boolean; origin: string | null }
-interface BlockIndex { ranges: BlockRange[]; metadata: boolean; definitions: boolean; plainExtension: boolean }
+export interface BlockIndex { ranges: BlockRange[]; metadata: boolean; definitions: boolean; plainExtension: boolean }
+
+/** localMarkdown moves ranges in place, so a kept index needs its own ranges. */
+export const copyIndex = (index: BlockIndex): BlockIndex => ({ ...index, ranges: index.ranges.map(range => ({ ...range })) });
 
 function hasDefinitions(node: { type: string; children?: readonly RootContent[] }): boolean {
   return node.type === 'definition' || node.type === 'footnoteDefinition' || !!node.children?.some(hasDefinitions);

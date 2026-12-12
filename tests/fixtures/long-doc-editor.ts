@@ -249,3 +249,33 @@ export async function editSource(source: string, target: string, action: string)
     return { target, saved, undone: s.getMarkdown() };
   } finally { await s.destroy(); }
 }
+
+/** Tab, Shift+Tab and Enter in a list of a long document (work order 16). Each step puts the
+ * caret after `needle`, sends the key and publishes; `parses` counts tokenizer runs over
+ * input at least half as long as the document, i.e. full reparses. */
+export async function listMoves(source: string, steps: [needle: string, key: string][]) {
+  const s = makeSurface(), w = window as any;
+  try {
+    w.largeInput = Math.floor(source.length / 2); w.largeParses = 0;
+    await s.load(source);
+    check(s.mode === 'rich', 'Long list document opened in source mode');
+    const loadParses = w.largeParses;
+    const view: EditorView = s.richView();
+    const results: { parses: number; text: string }[] = [];
+    for (const [needle, key] of steps) {
+      let at = -1;
+      view.state.doc.descendants((node, pos) => {
+        if (at < 0 && node.isText && node.text === needle) at = pos + node.nodeSize;
+        return at < 0;
+      });
+      check(at >= 0, 'Missing list item: ' + needle);
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at)));
+      w.largeParses = 0;
+      const shiftKey = key.startsWith('Shift+'), name = key.replace('Shift+', '');
+      view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: name, shiftKey, keyCode: name === 'Enter' ? 13 : 9, bubbles: true, cancelable: true }));
+      const text = s.getMarkdown();
+      results.push({ parses: w.largeParses, text });
+    }
+    return { loadParses, results };
+  } finally { w.largeInput = 0; await s.destroy(); }
+}
