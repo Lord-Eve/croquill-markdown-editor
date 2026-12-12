@@ -17,7 +17,7 @@ import type { EditorView as RichView } from '@milkdown/kit/prose/view';
 import { setBlockType, wrapIn } from '@milkdown/kit/prose/commands';
 import { wrapInList, liftListItem, sinkListItem } from '@milkdown/kit/prose/schema-list';
 import { closeHistory, undo as richUndo, redo as richRedo } from '@milkdown/kit/prose/history';
-import type { Node as RichNode } from '@milkdown/kit/prose/model';
+import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import { Prec, EditorState, EditorSelection, Transaction } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, undo, redo } from '@codemirror/commands';
@@ -33,7 +33,7 @@ import { configureHtmlBreaks, handleHtmlBreakKey } from './html-break';
 import { handleShiftEnterSplit, splitAtLineBreak } from './line-break-split';
 import { retainMarkdown, sharedRichParser } from './markdown-ast';
 import { deferredLayout } from './deferred-layout';
-import { indexMarkdown, localMarkdown } from './local-markdown';
+import { copyIndex, indexMarkdown, localMarkdown, type BlockIndex } from './local-markdown';
 import { matchesRichDocument, preserveUntouchedSource } from './untouched-source';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
 import { applyListOrders, listItemMarkers, planListMove, writeListMarkers, type ListMovePlan } from './list-markers';
@@ -231,7 +231,7 @@ export class MarkdownSurface {
   private sourceInput?: string;
   private richSnapshot?: RichNode;
   private richOriginDocument?: RichNode;
-  private blockIndex: ReturnType<typeof indexMarkdown> = null;
+  private blockIndex: BlockIndex | null = null;
   private originalRanges = new WeakMap<RichNode, string>();
   private releaseOrigin?: () => void;
   private forceFullSerialization = false; // Browser tests can compare the reference writer.
@@ -255,9 +255,9 @@ export class MarkdownSurface {
   private richDefaultNewline = '\n';
   private richContexts = new Map<string, { base: string; origin: RichNode | undefined; originText: string; notice: string | null }>();
   /** Documents just before an ordered-list Enter or a list Tab / Shift+Tab and their published source, for an exact undo. */
-  private richEnterSources: { doc: RichNode; text: string }[] = [];
+  private richEnterSources: { doc: RichNode; text: string; index: BlockIndex | null }[] = [];
   private numberListEnter = false;
-  private listMovePlan: { doc: RichNode; block: number; plan: ListMovePlan } | undefined;
+  private listMovePlan: { doc: RichNode; block: number; blockPos: number; plan: ListMovePlan } | undefined;
   private linkHintShown = false;
   private outlineCache?: { raw: string; items: MarkdownOutlineItem[] };
   private cancelModeScrollRestore?: () => void;
@@ -499,18 +499,17 @@ export class MarkdownSurface {
           this.richContextVersion = version;
         }
         const exact = this.richExactSources.size ? this.richExactSources.get(JSON.stringify(document.toJSON())) : undefined;
-        const restored = exact ?? (this.richOriginDocument?.eq(document) ? this.richOriginText : undefined) ??
-          this.richEnterSources.find(known => known.doc.eq(document))?.text;
+        const original = exact === undefined && this.richOriginDocument?.eq(document) ? this.richOriginText : undefined;
+        const known = exact === undefined && original === undefined ? this.richEnterSources.find(entry => entry.doc.eq(document)) : undefined;
+        const restored = exact ?? original ?? known?.text;
         if (restored !== undefined) {
           this.raw = restored;
-          this.blockIndex = this.indexPublished(restored, document);
+          // The block index of a known source was kept with it: no reparse of a long document.
+          this.blockIndex = known?.index ? this.restoreIndex(known.index, restored, document) : this.indexPublished(restored, document);
         } else {
           if (changedContext) this.blockIndex = null;
           this.raw = this.serializeRich();
-          if (this.listMovePlan?.doc === document) {
-            const moved = this.writeListMovePlan(this.raw, document, this.listMovePlan);
-            if (moved !== this.raw) { this.raw = moved; this.blockIndex = this.indexPublished(moved, document); }
-          }
+          if (this.listMovePlan?.doc === document) this.writeListMovePlan(document, this.listMovePlan);
         }
         this.richSnapshot = document;
         this.richInput = this.raw;
@@ -795,14 +794,14 @@ export class MarkdownSurface {
    * list's own numbering style, and the source before Enter is kept for an exact undo. */
   private handleOrderedListEnter(view: RichView, event: KeyboardEvent, next: () => boolean): boolean {
     if (!isOrderedListEnter(view, event)) return next();
-    const before = view.state.doc, text = this.getMarkdown();
+    const before = view.state.doc, text = this.getMarkdown(), index = this.blockIndex && copyIndex(this.blockIndex);
     let handled = next();
     if (!handled && splitOrderedListItem(view)) {
       event.preventDefault();
       handled = true;
     }
     if (view.state.doc !== before) {
-      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text }];
+      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text, index }];
       this.numberListEnter = true;
       try { this.getMarkdown(); } finally { this.numberListEnter = false; }
     }
@@ -829,33 +828,63 @@ export class MarkdownSurface {
     const { state } = view, itemType = state.schema.nodes.list_item;
     const command = lift ? liftListItem(itemType) : sinkListItem(itemType);
     if (!command(state)) return false;
-    const text = this.getMarkdown(), before = view.state.doc;
+    const text = this.getMarkdown(), before = view.state.doc, index = this.blockIndex && copyIndex(this.blockIndex);
     let tr: ProseTransaction | undefined;
     command(view.state, transaction => { tr = transaction; });
     if (!tr) return false;
-    const { $from, $to } = view.state.selection, block = $from.index(0);
+    const { $from, $to } = view.state.selection, block = $from.index(0), blockPos = $from.before(1);
     const range = $from.blockRange($to, node => node.childCount > 0 && node.firstChild!.type === itemType);
+    // Only the caret's top-level block is read: its own slice of the source, by the block index.
+    const source = this.richSnapshot === before ? this.blockSource(block) : null;
     let plan: ListMovePlan | null = null;
-    if (range && (!lift || $from.node(range.depth - 1).type === itemType) && this.richSnapshot === before) {
-      plan = planListMove(before, tr.doc, tr.mapping, listItemMarkers(text, before, block), lift ? 'lift' : 'sink', block);
+    if (range && (!lift || $from.node(range.depth - 1).type === itemType) && source) {
+      plan = planListMove(before, tr.doc, tr.mapping, listItemMarkers(source.text, source.at, before.child(block), blockPos), lift ? 'lift' : 'sink', block);
       applyListOrders(tr, plan);
     }
     view.dispatch(tr);
     if (view.state.doc !== before) {
-      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text }];
-      if (plan?.markers.size) this.listMovePlan = { doc: view.state.doc, block, plan };
+      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text, index }];
+      if (plan?.markers.size) this.listMovePlan = { doc: view.state.doc, block, blockPos, plan };
       try { this.getMarkdown(); } finally { this.listMovePlan = undefined; }
     }
     return true;
   }
 
-  private writeListMovePlan(text: string, doc: RichNode, { block, plan }: { block: number; plan: ListMovePlan }): string {
-    const candidate = writeListMarkers(text, doc, block, plan);
-    if (candidate === text) return text;
+  /** The published source of top-level block `block`, from the start of its first line. */
+  private blockSource(block: number): { text: string; at: number } | null {
+    const range = this.blockIndex?.ranges[block];
+    if (!range || range.blocked) return null;
+    const at = Math.max(this.raw.lastIndexOf('\n', range.from - 1), this.raw.lastIndexOf('\r', range.from - 1)) + 1;
+    if (!/^[ \t]*$/.test(this.raw.slice(at, range.from))) return null;
+    return { text: this.raw.slice(at, range.to), at };
+  }
+
+  /** Write the planned list markers into the just published source of one block. Only that
+   * block is parsed and checked, and only its range in the block index moves. */
+  private writeListMovePlan(doc: RichNode, { block, blockPos, plan }: { block: number; blockPos: number; plan: ListMovePlan }): void {
+    const source = this.blockSource(block), node = doc.child(block);
+    if (!source || !this.blockIndex) return;
+    const current = listItemMarkers(source.text, source.at, node, blockPos);
+    // A top-level list keeps its first marker, so it stays apart from (or joined to) its neighbours.
+    const first = node.type.name === 'bullet_list' || node.type.name === 'ordered_list' ? blockPos + 1 : -1;
+    const kept = first < 0 || !plan.markers.has(first) || current.get(first)?.text === plan.markers.get(first);
+    const candidate = writeListMarkers(source.text, source.at, current, plan);
+    if (!kept || candidate === source.text) return;
     try {
-      const parsed = this.crepe!.editor.action(ctx => ctx.get(parserCtx)(splitFrontmatter(candidate).body));
-      return matchesRichDocument(parsed, doc) ? candidate : text;
-    } catch { return text; }
+      const parsed = this.crepe!.editor.action(ctx => ctx.get(parserCtx)(candidate));
+      if (!matchesRichDocument(parsed, doc.copy(Fragment.from(node)))) return;
+    } catch { return; }
+    const delta = candidate.length - source.text.length, { ranges } = this.blockIndex;
+    this.raw = this.raw.slice(0, source.at) + candidate + this.raw.slice(source.at + source.text.length);
+    ranges[block].to += delta;
+    for (let i = block + 1; i < ranges.length; i++) { ranges[i].from += delta; ranges[i].to += delta; }
+  }
+
+  /** A kept block index for a restored source; the restored document is equal to the one it was made for. */
+  private restoreIndex(index: BlockIndex, text: string, doc: RichNode): BlockIndex {
+    const copy = copyIndex(index);
+    if (text === this.richOriginText) doc.forEach((node, _offset, i) => { if (copy.ranges[i].origin !== null) this.originalRanges.set(node, copy.ranges[i].origin!); });
+    return copy;
   }
 
   private joinIndentedParagraph(view: RichView, event: KeyboardEvent): boolean {

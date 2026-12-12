@@ -22,7 +22,8 @@ describe('long document publishing', () => {
     await page.route('**/node_modules/.vite-tests/deps/*.js*', async route => {
       const response = await route.fetch();
       const body = (await response.text()).replace(/function fromMarkdown\(value, encoding, options\) \{/g,
-        '$&\nif (value === window.countedSource) window.fullParses++;');
+        '$&\nif (value === window.countedSource) window.fullParses++;' +
+        '\nif (window.largeInput && typeof value === "string" && value.length >= window.largeInput) window.largeParses++;');
       await route.fulfill({ response, body });
     });
     const address = server.httpServer!.address();
@@ -134,4 +135,33 @@ describe('long document publishing', () => {
   ])('falls back for %s', async (reason,prefix,suffix,insert) => {
     await page.evaluate(args => (window as any).checks.fallback(...args),[prefix,suffix,insert,reason]);
   });
+
+  // Work order 16, PR #20 review: Tab and Shift+Tab read and check only the caret's top-level
+  // block, and the Enter after them still publishes that block alone.
+  it('moves list items in a long document without reparsing the whole document', async () => {
+    const section = (i: number, list = '1. 甲' + i + '号\n2. 乙' + i + '号\n3. 丙' + i + '号\n') =>
+      '## 第' + i + '节\n\n正文 **加粗' + i + '** 和 [链接' + i + '](https://example.com/' + i + ') 的一段文字。\n\n' + list;
+    const sections = Array.from({ length: 600 }, (_, i) => section(i));
+    const source = sections.join('\n');
+    const steps: [string, string, number, string][] = [
+      ['乙200号', 'Tab', 200, '1. 甲200号\n   1. 乙200号\n2. 丙200号\n'],
+      ['乙200号', 'Shift+Tab', 200, '1. 甲200号\n2. 乙200号\n3. 丙200号\n'],
+      ['丙200号', 'Enter', 200, '1. 甲200号\n2. 乙200号\n3. 丙200号\n4. \n'],
+      ['乙400号', 'Tab', 400, '1. 甲400号\n   1. 乙400号\n2. 丙400号\n'],
+      ['丙400号', 'Tab', 400, '1. 甲400号\n   1. 乙400号\n   2. 丙400号\n'],
+      ['乙400号', 'Shift+Tab', 400, '1. 甲400号\n1. 乙400号\n   1. 丙400号\n'],
+      ['丙400号', 'Enter', 400, '1. 甲400号\n1. 乙400号\n   1. 丙400号\n   1. \n'],
+    ];
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.listMoves(...args),
+      [source, steps.map(([needle, key]) => [needle, key])] as const);
+    // The counter sees the full parse made when the document opens.
+    expect(loadParses).toBeGreaterThan(0);
+    expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
+    const expected = [...sections];
+    steps.forEach(([, , index, list], k) => {
+      expected[index] = section(index, list);
+      // Every byte outside the edited list stays as it was.
+      expect(results[k].text).toBe(expected.join('\n'));
+    });
+  }, 60000);
 });

@@ -1,8 +1,7 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import type { Transaction } from '@milkdown/kit/prose/state';
 import type { Mapping } from '@milkdown/kit/prose/transform';
-import { parseMarkdownAst, splitFrontmatter } from './fidelity';
-import { indexMarkdown } from './local-markdown';
+import { parseMarkdownAst } from './markdown-ast';
 import { insertedItemNumbers, numberLike } from './list-enter';
 
 interface AstNode {
@@ -25,38 +24,33 @@ export interface ItemMarker {
 
 const MARKER = /^(?:([-*+])|(\d{1,9})([.)]))(?=[ \t\r\n]|$)/;
 
-/** The source marker of each list item in the top-level block `block`, by the item's
- * position in `doc`. Items pair up in document order; a block whose items do not pair up
- * with the source gives no markers. */
-export function listItemMarkers(text: string, doc: RichNode, block: number): Map<number, ItemMarker> {
+/** The source marker of each list item in one top-level block, by the item's position in
+ * the document. `source` is that block's own Markdown from the start of its first line and
+ * `at` its offset in the whole text; only this slice is parsed. Items pair up in document
+ * order; a block whose items do not pair up with the source gives no markers. */
+export function listItemMarkers(source: string, at: number, block: RichNode, blockPos: number): Map<number, ItemMarker> {
   const result = new Map<number, ItemMarker>();
-  const index = indexMarkdown(text, doc);
-  const range = index?.ranges[block];
-  if (!range || range.blocked || block >= doc.childCount) return result;
-  const { prefix, body } = splitFrontmatter(text);
-  const ast = (parseMarkdownAst(body).children as AstNode[]).find(node => node.position?.start.offset === range.from - prefix.length);
-  if (!ast) return result;
-  let at = 0;
-  for (let i = 0; i < block; i++) at += doc.child(i).nodeSize;
+  const roots = parseMarkdownAst(source).children as AstNode[];
+  if (roots.length !== 1) return result;
   const rich: { pos: number; ordered: boolean }[] = [];
-  doc.child(block).descendants((node, pos, parent) => {
-    if (node.type.name === 'list_item') rich.push({ pos: at + 1 + pos, ordered: parent?.type.name === 'ordered_list' });
+  block.descendants((node, pos, parent) => {
+    if (node.type.name === 'list_item') rich.push({ pos: blockPos + 1 + pos, ordered: parent?.type.name === 'ordered_list' });
   });
-  const source: { node: AstNode; ordered: boolean }[] = [];
+  const items: { node: AstNode; ordered: boolean }[] = [];
   (function visit(node: AstNode): void {
     node.children?.forEach(child => {
-      if (child.type === 'listItem') source.push({ node: child, ordered: !!node.ordered });
+      if (child.type === 'listItem') items.push({ node: child, ordered: !!node.ordered });
       visit(child);
     });
-  })({ type: 'root', children: [ast] });
-  if (rich.length !== source.length || rich.some((item, k) => item.ordered !== source[k].ordered)) return result;
+  })({ type: 'root', children: roots });
+  if (rich.length !== items.length || rich.some((item, k) => item.ordered !== items[k].ordered)) return result;
   rich.forEach((item, k) => {
-    const offset = source[k].node.position?.start.offset;
+    const offset = items[k].node.position?.start.offset;
     if (offset == null) return;
-    const from = prefix.length + offset, match = MARKER.exec(text.slice(from));
+    const match = MARKER.exec(source.slice(offset));
     if (!match) return;
     result.set(item.pos, {
-      from, text: match[0], mark: match[1] ?? match[3],
+      from: at + offset, text: match[0], mark: match[1] ?? match[3],
       number: match[2] === undefined ? null : Number(match[2]), digits: match[2] ?? '',
     });
   });
@@ -185,17 +179,17 @@ export function applyListOrders(tr: Transaction, plan: ListMovePlan): void {
   }
 }
 
-/** Write the planned markers into `text`, the Markdown of `doc`. Only the marker bytes change. */
-export function writeListMarkers(text: string, doc: RichNode, block: number, plan: ListMovePlan): string {
-  if (!plan.markers.size) return text;
-  const current = listItemMarkers(text, doc, block);
+/** Write the planned markers into `source`, whose current markers are `current` (offsets
+ * counted from `at`). Only the marker bytes change; a planned item that cannot be found
+ * leaves the source as it is. */
+export function writeListMarkers(source: string, at: number, current: Map<number, ItemMarker>, plan: ListMovePlan): string {
   const changes: { from: number; to: number; text: string }[] = [];
   for (const [pos, marker] of plan.markers) {
     const found = current.get(pos);
-    if (!found) return text;
-    if (found.text !== marker) changes.push({ from: found.from, to: found.from + found.text.length, text: marker });
+    if (!found) return source;
+    if (found.text !== marker) changes.push({ from: found.from - at, to: found.from - at + found.text.length, text: marker });
   }
-  let result = text;
+  let result = source;
   for (const change of changes.sort((a, b) => b.from - a.from)) result = result.slice(0, change.from) + change.text + result.slice(change.to);
   return result;
 }
