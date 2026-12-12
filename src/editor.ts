@@ -13,7 +13,6 @@ import { InputRule } from '@milkdown/kit/prose/inputrules';
 import { Typewriter, writingDecorations } from './writing-modes';
 import { handleBlockBoundary } from './block-boundary';
 import { NodeSelection, Plugin, Selection, TextSelection, type Command, type Transaction as ProseTransaction } from '@milkdown/kit/prose/state';
-import { canSplit } from '@milkdown/kit/prose/transform';
 import type { EditorView as RichView } from '@milkdown/kit/prose/view';
 import { setBlockType, wrapIn } from '@milkdown/kit/prose/commands';
 import { wrapInList, liftListItem, sinkListItem } from '@milkdown/kit/prose/schema-list';
@@ -31,18 +30,20 @@ import { orderedVisibleHeading, pickVisibleHeadingIndex } from './outline-tree';
 import { applyRichSelectionFromRaw, applySourceSelectionFromRaw, captureModePosition, createSourceSegmentLookup, initializeRichModePosition, modeNodeSelectionGuardPlugin, scheduleModeScrollRestore } from './mode-position';
 import { handleHtmlBlockKey, htmlBlockPlugin, isFocusedHtmlSource, isHtmlSourceComposing, rawMarkdownBlock } from './raw-markdown';
 import { configureHtmlBreaks, handleHtmlBreakKey } from './html-break';
+import { handleShiftEnterSplit, splitAtLineBreak } from './line-break-split';
 import { retainMarkdown, sharedRichParser } from './markdown-ast';
 import { deferredLayout } from './deferred-layout';
 import { indexMarkdown, localMarkdown } from './local-markdown';
 import { matchesRichDocument, preserveUntouchedSource } from './untouched-source';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
+import { applyListOrders, listItemMarkers, planListMove, writeListMarkers, type ListMovePlan } from './list-markers';
 import { preserveTableSource } from './table-source';
 import { configureEmptyListItems, preserveEmptyListSource } from './empty-list';
 import { createInlineRawMarkdown, handleInlineRawKey, hasUnsafeInlineTableContent } from './inline-raw';
 import { alertBlock, configureAlerts } from './alerts';
 import { highlightMark } from './highlight';
 import { configureInlineSource } from './inline-source-markdown';
-import { blockSpans, deleteHeadingAttribute, handleSourceArrow, handleSourceEnter, inlineSourcePlugin, insertOrEditLink, linkAtCoords, sourceEnterMarkers, toggleInlineSyntax, visibleText } from './inline-source-view';
+import { blockSpans, deleteHeadingAttribute, handleSourceArrow, handleSourceEnter, inlineSourcePlugin, insertOrEditLink, linkAtCoords, toggleInlineSyntax, visibleText } from './inline-source-view';
 import { customHeadingId, matchHeading } from './heading-anchors';
 import { INLINE_OBJECT, isOpenLinkClick } from './inline-source';
 import { hasPlainExtension, preserveRenderedSource } from './rendered-source';
@@ -143,27 +144,7 @@ function handleSplitLineBreakEnter(view: RichView, event: KeyboardEvent): boolea
   }
   const delFrom = isMarkdownBreak($from.nodeAfter) ? $from.pos : isMarkdownBreak($from.nodeBefore) ? $from.pos - 1 : -1;
   if (delFrom < 0) return false;
-
-  const tr = view.state.tr.delete(delFrom, delFrom + 1);
-  let splitPos = delFrom;
-  const $split = tr.doc.resolve(splitPos);
-  const markers = sourceEnterMarkers($split.parent, $split.parentOffset);
-  if (markers) {
-    tr.insertText(markers.closing + markers.opening, splitPos);
-    splitPos += markers.closing.length;
-    tr.setSelection(TextSelection.create(tr.doc, splitPos));
-  }
-  const $target = tr.doc.resolve(splitPos);
-  if ($target.depth >= 2 && $target.node(-1).type === schema.nodes.list_item) {
-    const nextType = splitPos === $target.end() ? $target.node(-1).contentMatchAt(0).defaultType : null;
-    const types = nextType ? [null, { type: nextType }] : undefined;
-    if (!canSplit(tr.doc, splitPos, 2, types)) return false;
-    tr.split(splitPos, 2, types);
-  } else {
-    if (!canSplit(tr.doc, splitPos, 1)) return false;
-    tr.split(splitPos, 1);
-  }
-  view.dispatch(tr.scrollIntoView());
+  if (!splitAtLineBreak(view, delFrom, delFrom + 1)) return false;
   event.preventDefault();
   return true;
 }
@@ -273,9 +254,10 @@ export class MarkdownSurface {
   private unreliableRich?: string;
   private richDefaultNewline = '\n';
   private richContexts = new Map<string, { base: string; origin: RichNode | undefined; originText: string; notice: string | null }>();
-  /** Documents just before an ordered-list Enter and their published source, for an exact undo. */
+  /** Documents just before an ordered-list Enter or a list Tab / Shift+Tab and their published source, for an exact undo. */
   private richEnterSources: { doc: RichNode; text: string }[] = [];
   private numberListEnter = false;
+  private listMovePlan: { doc: RichNode; block: number; plan: ListMovePlan } | undefined;
   private linkHintShown = false;
   private outlineCache?: { raw: string; items: MarkdownOutlineItem[] };
   private cancelModeScrollRestore?: () => void;
@@ -525,6 +507,10 @@ export class MarkdownSurface {
         } else {
           if (changedContext) this.blockIndex = null;
           this.raw = this.serializeRich();
+          if (this.listMovePlan?.doc === document) {
+            const moved = this.writeListMovePlan(this.raw, document, this.listMovePlan);
+            if (moved !== this.raw) { this.raw = moved; this.blockIndex = this.indexPublished(moved, document); }
+          }
         }
         this.richSnapshot = document;
         this.richInput = this.raw;
@@ -754,8 +740,7 @@ export class MarkdownSurface {
         }
       }
     }
-    else if (action === 'indent') command(sinkListItem(schema.nodes.list_item));
-    else if (action === 'outdent') command(liftListItem(schema.nodes.list_item));
+    else if (action === 'indent' || action === 'outdent') this.moveListItem(view, action === 'outdent');
     else if (action === 'code-block' || action === 'codeblock') command(setBlockType(schema.nodes.code_block, { language: '' }));
     else if (action === 'table') this.crepe.editor.action((ctx) => ctx.get(commandsCtx).call(insertTableCommand.key, { row: 3, col: 3 }));
     else if (action === 'image') {
@@ -822,6 +807,55 @@ export class MarkdownSurface {
       try { this.getMarkdown(); } finally { this.numberListEnter = false; }
     }
     return handled;
+  }
+
+  /** Tab / Shift+Tab in a list item's text, as the stock list keymap does them, plus the
+   * markers official Typora writes (work order 16 B, C). Inside a table cell or a code
+   * block the key keeps its own meaning. */
+  private handleListIndentKey(view: RichView, event: KeyboardEvent): boolean {
+    if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || view.composing) return false;
+    const { $from } = view.state.selection;
+    if (!$from.parent.isTextblock || $from.parent.type.spec.code || $from.depth < 2 ||
+        $from.node(-1).type !== view.state.schema.nodes.list_item) return false;
+    if (!this.moveListItem(view, event.shiftKey)) return false;
+    event.preventDefault();
+    return true;
+  }
+
+  /** Sink or lift the selected list items in one undo step. The moved items and the lists
+   * they leave or join get their markers by Typora's rules; the source before the move is
+   * kept for an exact undo. Shift+Tab on a top-level item leaves the list as before. */
+  private moveListItem(view: RichView, lift: boolean): boolean {
+    const { state } = view, itemType = state.schema.nodes.list_item;
+    const command = lift ? liftListItem(itemType) : sinkListItem(itemType);
+    if (!command(state)) return false;
+    const text = this.getMarkdown(), before = view.state.doc;
+    let tr: ProseTransaction | undefined;
+    command(view.state, transaction => { tr = transaction; });
+    if (!tr) return false;
+    const { $from, $to } = view.state.selection, block = $from.index(0);
+    const range = $from.blockRange($to, node => node.childCount > 0 && node.firstChild!.type === itemType);
+    let plan: ListMovePlan | null = null;
+    if (range && (!lift || $from.node(range.depth - 1).type === itemType) && this.richSnapshot === before) {
+      plan = planListMove(before, tr.doc, tr.mapping, listItemMarkers(text, before, block), lift ? 'lift' : 'sink', block);
+      applyListOrders(tr, plan);
+    }
+    view.dispatch(tr);
+    if (view.state.doc !== before) {
+      this.richEnterSources = [...this.richEnterSources.slice(-15), { doc: before, text }];
+      if (plan?.markers.size) this.listMovePlan = { doc: view.state.doc, block, plan };
+      try { this.getMarkdown(); } finally { this.listMovePlan = undefined; }
+    }
+    return true;
+  }
+
+  private writeListMovePlan(text: string, doc: RichNode, { block, plan }: { block: number; plan: ListMovePlan }): string {
+    const candidate = writeListMarkers(text, doc, block, plan);
+    if (candidate === text) return text;
+    try {
+      const parsed = this.crepe!.editor.action(ctx => ctx.get(parserCtx)(splitFrontmatter(candidate).body));
+      return matchesRichDocument(parsed, doc) ? candidate : text;
+    } catch { return text; }
   }
 
   private joinIndentedParagraph(view: RichView, event: KeyboardEvent): boolean {
@@ -1114,7 +1148,7 @@ export class MarkdownSurface {
         },
         props: {
           handleDOMEvents: {
-            keydown: (view, event) => this.handleOrderedListEnter(view, event, () => this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event)),
+            keydown: (view, event) => this.handleOrderedListEnter(view, event, () => this.handleListIndentKey(view, event) || this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleShiftEnterSplit(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event)),
             copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
             cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
             paste: (view, event) => {

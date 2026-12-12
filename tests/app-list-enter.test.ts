@@ -178,10 +178,11 @@ describe('Enter in ordered lists and Shift+Enter in quotes through the real app'
     ['>甲\n', '乙', '>甲<br />\n', '>甲\n>乙\n'],
     ['>>甲\n', '乙', '>>甲<br />\n', '>>甲\n>>乙\n'],
     ['> 甲\n', '乙', '> 甲<br />\n', '> 甲\n> 乙\n'],
-    // The empty middle line is a Markdown hard break (`\`) on a line of its own.
-    ['>甲\n>乙\n', '丙', '>甲\n>\\\n>乙\n', '>甲\n>丙\n>乙\n'],
-    ['>甲\r\n>乙\r\n', '丙', '>甲\r\n>\\\r\n>乙\r\n', '>甲\r\n>丙\r\n>乙\r\n'],
-    ['> [!NOTE]\n>甲\n>乙\n', '丙', '> [!NOTE]\n>甲\n>\\\n>乙\n', '> [!NOTE]\n>甲\n>丙\n>乙\n'],
+    // Work order 16 A: Shift+Enter between two lines splits the paragraph, as official Typora
+    // does; the caret starts the second paragraph, so the typed text goes before "乙".
+    ['>甲\n>乙\n', '丙', '>甲\n>\n>乙\n', '>甲\n>\n>丙乙\n'],
+    ['>甲\r\n>乙\r\n', '丙', '>甲\r\n>\r\n>乙\r\n', '>甲\r\n>\r\n>丙乙\r\n'],
+    ['> [!NOTE]\n>甲\n>乙\n', '丙', '> [!NOTE]\n>甲\n>\n>乙\n', '> [!NOTE]\n>甲\n>\n>丙乙\n'],
   ];
 
   it.each(quoteCases)('keeps quote lines and copies their prefix on Shift+Enter: %j', async (original, typed, afterKey, afterType) => {
