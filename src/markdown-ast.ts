@@ -3,6 +3,7 @@ import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import type { Root } from 'mdast';
+import { addEmptyParagraphs } from './empty-paragraphs';
 
 const gfm = unified().use(remarkParse).use(remarkGfm);
 const math = gfm().use(remarkMath);
@@ -20,12 +21,20 @@ function entryFor(text: string): Entry {
   return entry;
 }
 
+/** Extra blank lines become empty paragraphs here, once, before the tree is shared. */
+function parseWith(parser: { parse(text: string): Root }, text: string): Root {
+  const tree = parser.parse(text);
+  // remark treats a leading BOM as transport metadata, excluding it from offsets.
+  addEmptyParagraphs(tree, text.replace(/^\uFEFF/, ''));
+  return tree;
+}
+
 /** Shared trees are read-only. A transform that rewrites nodes must take a copy. */
 export function parseMarkdownAst(text: string, dialect: 'math' | 'gfm' = 'math'): Root {
   const entry = entryFor(text);
   // remark-math has only dollar delimiters. Without one, the trees coincide.
-  if (dialect === 'gfm' && text.includes('$')) return entry.gfm ??= gfm.parse(text);
-  return entry.math ??= math.parse(text);
+  if (dialect === 'gfm' && text.includes('$')) return entry.gfm ??= parseWith(gfm, text);
+  return entry.math ??= parseWith(math, text);
 }
 
 /** Milkdown uses the same GFM + math grammar. Its remark transforms mutate

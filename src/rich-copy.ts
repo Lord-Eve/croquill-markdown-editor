@@ -1,6 +1,7 @@
 import { Fragment, Slice, type Node as RichNode, type Schema } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView as RichView } from '@milkdown/kit/prose/view';
+import { takesCaretParagraph } from './empty-paragraph-writer';
 import { selectionSourceMarkers, visibleText } from './inline-source-view';
 import { applyClipboardStyles, collectReferenceDefinitions, renderMarkdownDom, type ReferenceDefinitions } from './render-markdown';
 
@@ -90,6 +91,7 @@ function unwrapOpenSingleBlock(slice: Slice): Fragment {
 
 function renderCellContent(doc: Document, cell: RichNode, schema: Schema,
   writeRichBody: (doc: RichNode) => string, referenceDefinitions: ReferenceDefinitions): Node[] {
+  if (!cell.textContent && cell.childCount === 1 && !cell.firstChild!.childCount) return [];
   const tempDoc = schema.topNodeType.createAndFill(null, cell.content);
   if (!tempDoc) return [doc.createTextNode(visibleText(cell.textContent))];
   const md = writeRichBody(tempDoc);
@@ -185,6 +187,14 @@ export function buildRichClipboardHtml(view: RichView, slice: Slice,
   return container.innerHTML;
 }
 
+/** The selected content, without the paragraph the editor adds for the caret at the end of the
+ * document. It is not text: pasted elsewhere it would turn into one more empty paragraph. */
+function selectedSlice({ selection, doc }: RichView['state']): Slice {
+  const slice = selection.content(), { content, openStart } = slice;
+  return takesCaretParagraph(doc) && content.childCount > 1 && selection.to > doc.content.size - doc.lastChild!.nodeSize
+    ? new Slice(content.cut(0, content.size - content.lastChild!.nodeSize), openStart, 0) : slice;
+}
+
 /** Populate formatted HTML + unchanged plain Markdown + internal Croquill slice on copy/cut. */
 export function handleRichCopyCut(view: RichView, event: ClipboardEvent,
   writeRichBody: (doc: RichNode) => string, fullMarkdown: string): boolean {
@@ -193,7 +203,7 @@ export function handleRichCopyCut(view: RichView, event: ClipboardEvent,
   const data = event.clipboardData;
   let originalDom: HTMLElement, plainText: string, richHtml: string;
   try {
-    const slice = view.state.selection.content();
+    const slice = selectedSlice(view.state);
     ({ dom: originalDom, text: plainText } = view.serializeForClipboard(slice));
     richHtml = buildRichClipboardHtml(view, slice, writeRichBody, fullMarkdown);
   } catch {

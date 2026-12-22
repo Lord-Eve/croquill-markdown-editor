@@ -70,7 +70,10 @@ describe('long document publishing', () => {
       'echo tide', '蓝色浮标', '南岸灯塔', 'a+b', '船长', '礁石', '收起风帆'].map(target => ['insert', target, target, target + '字']),
     ['split', '甲板上', '甲板上', '甲板上\n\n'],
     ['break', '甲板上', '甲板上', '甲板上\n'],
-    ['join', '船舷投下了倒影。', '钟声。\n\n\n\n  船舷', '钟声。  船舷'],
+    // Work order 17: the extra blank lines between the two are an empty paragraph, which the first
+    // Backspace removes. The second one joins the paragraphs.
+    ['join', '船舷投下了倒影。', '钟声。\n\n\n\n  船舷', '钟声。\n\n  船舷'],
+    ['join twice', '船舷投下了倒影。', '钟声。\n\n\n\n  船舷', '钟声。  船舷'],
     ['delete', '物资清单', '物资清单\n\n', ''],
     ['paste', '灯芯', '灯芯', '灯芯粘贴内容'],
     ['row', '石滩', '| 石滩 | 三公里 |', '| 石滩 | 三公里 |\n| 新 | 新 |'],
@@ -80,7 +83,7 @@ describe('long document publishing', () => {
   for (const [action, target, old, replacement] of edits) {
     it.each(['public', 'short'])('%s preserves exact bytes on ' + action + ' at ' + target, async size => {
       const block = sample.split(/\n{2,}/).find(s => s.includes(target))!;
-      const short = action === 'join' ? '甲板上听见钟声。\n\n\n\n  船舷投下了倒影。' :
+      const short = action.startsWith('join') ? '甲板上听见钟声。\n\n\n\n  船舷投下了倒影。' :
         action === 'delete' ? block + '\n\n尾页' : '卷首\n====\n\n' + block + '\n\n尾页';
       const source = size === 'public' ? sample : short;
       const result = await page.evaluate(args => (window as any).checks.editSource(...args), [source, target, action]);
@@ -163,5 +166,33 @@ describe('long document publishing', () => {
       // Every byte outside the edited list stays as it was.
       expect(results[k].text).toBe(expected.join('\n'));
     });
+  }, 60000);
+
+  // Work order 17: a new, filled or removed empty paragraph is published with its neighbours alone.
+  it('writes empty paragraphs in a long document without reparsing the whole document', async () => {
+    const section = (i: number, middle = '\n\n') => '## 第' + i + '节\n\n正文 **加粗' + i + '** 的甲' + i + '号' + middle +
+      '>引用' + i + '\n>\n>\n>\n>乙' + i + '号\n\n\n\n丙' + i + '号\n\n\n';
+    const sections = Array.from({ length: 600 }, (_, i) => section(i));
+    const steps: [string, string[], string, number, string][] = [
+      ['甲200号', ['Enter'], '', 200, section(200, '\n\n\n\n')],
+      ['', ['Enter'], '', 200, section(200, '\n\n\n\n\n\n')],
+      ['', ['Backspace'], '', 200, section(200, '\n\n\n\n')],
+      ['', [], '新的 **一** 段', 200, section(200, '\n\n新的 **一** 段\n\n')],
+      ['丙300号', ['Enter'], '', 300, section(300).replace('丙300号', '丙300号\n\n')],
+      ['', [], '丁', 300, section(300).replace('丙300号', '丙300号\n\n丁')],
+      ['乙400号', ['Enter'], '', 400, section(400).replace('>乙400号', '>乙400号\n>\n>')],
+      ['', [], '丁', 400, section(400).replace('>乙400号', '>乙400号\n>\n>丁')],
+      ['丙599号', ['Enter'], '', 599, section(599).trimEnd() + '\n\n\n\n\n'],
+    ];
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.emptyParagraphs(...args),
+      [sections.join(''), steps.map(([needle, keys, typed]) => [needle, keys, typed])] as const);
+    expect(loadParses).toBeGreaterThan(0);
+    const expected = [...sections];
+    steps.forEach(([, , , index, text], k) => {
+      expected[index] = text;
+      // Every byte outside the edited paragraph stays as it was.
+      expect(results[k].text).toBe(expected.join(''));
+    });
+    expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
   }, 60000);
 });

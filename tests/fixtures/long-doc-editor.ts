@@ -225,7 +225,10 @@ export async function editSource(source: string, target: string, action: string)
       if (action === 'item') view.dispatch(view.state.tr.insertText('新桨'));
     }
     else if (action === 'break') key('Enter', true);
-    else if (action === 'join') { select(at - target.length); key('Backspace'); }
+    else if (action === 'join' || action === 'join twice') {
+      select(at - target.length); key('Backspace');
+      if (action === 'join twice') { s.getMarkdown(); key('Backspace'); }
+    }
     else if (action === 'delete') {
       const pos = view.state.doc.resolve(at);
       view.dispatch(view.state.tr.delete(pos.before(1), pos.after(1)));
@@ -248,6 +251,38 @@ export async function editSource(source: string, target: string, action: string)
     s.format('undo');
     return { target, saved, undone: s.getMarkdown() };
   } finally { await s.destroy(); }
+}
+
+/** Empty paragraphs in a long document (work order 17). Each step puts the caret after `needle`, or
+ * leaves it where it is, sends the keys and publishes. `parses` counts full reparses, as below. */
+export async function emptyParagraphs(source: string, steps: [needle: string, keys: string[], typed: string][]) {
+  const s = makeSurface(), w = window as any;
+  try {
+    w.largeInput = Math.floor(source.length / 2); w.largeParses = 0;
+    await s.load(source);
+    check(s.mode === 'rich', 'Long document opened in source mode');
+    const loadParses = w.largeParses;
+    const view: EditorView = s.richView(), results: { parses: number; text: string }[] = [];
+    for (const [needle, keys, typed] of steps) {
+      let at = -1;
+      view.state.doc.descendants((node, pos) => {
+        if (at < 0 && needle && node.isText && node.text!.endsWith(needle)) at = pos + node.nodeSize;
+        return at < 0;
+      });
+      if (needle) {
+        check(at >= 0, 'Missing text: ' + needle);
+        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at)));
+      }
+      w.largeParses = 0;
+      for (const key of keys) {
+        view.dom.dispatchEvent(new KeyboardEvent('keydown', { key, keyCode: key === 'Enter' ? 13 : 8, bubbles: true, cancelable: true }));
+      }
+      if (typed) view.dispatch(view.state.tr.insertText(typed));
+      const text = s.getMarkdown();
+      results.push({ parses: w.largeParses, text });
+    }
+    return { loadParses, results };
+  } finally { w.largeInput = 0; await s.destroy(); }
 }
 
 /** Tab, Shift+Tab and Enter in a list of a long document (work order 16). Each step puts the

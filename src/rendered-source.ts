@@ -1,3 +1,4 @@
+import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
 import { alertTypeOf } from './alert-types';
 import { isHtmlComment } from './html-comments';
@@ -40,10 +41,11 @@ function hasRenderedSyntax(node: SourceNode, source: string): boolean {
     ['paragraph', 'heading', 'tableCell'].includes(node.type) && /==[^\n]+==/.test(proseOf(node)) ||
     !!node.children?.some(child => hasRenderedSyntax(child, source));
 }
-function range(node: SourceNode, source: string, separator = true): { from: number; to: number } | null {
+/** With the document's `tree`, the range takes in the separator after the node. */
+function range(node: SourceNode, source: string, tree?: SourceNode): { from: number; to: number } | null {
   const from = node.position?.start.offset, end = node.position?.end.offset;
   if (from == null || end == null) return null;
-  return { from, to: end + (separator ? /^[ \t\r\n]*/.exec(source.slice(end))?.[0].length || 0 : 0) };
+  return { from, to: tree ? separatorEnd(source, end, tree) : end };
 }
 
 function containerContext(node: SourceNode, source: string, context: string): string {
@@ -78,7 +80,7 @@ export function preserveRenderedSource(original: string, serialized: string): st
     const queue = sources.get(JSON.stringify(semantic(right)));
     const left = queue?.nodes[queue.next++];
     if (!left || !hasRenderedSyntax(left, original)) continue;
-    const a = range(left, original), b = range(right, serialized);
+    const a = range(left, original, before as SourceNode), b = range(right, serialized, after as SourceNode);
     if (a && b) wholeBlocks.set(right, { ...b, text: original.slice(a.from, a.to) });
   }
   // Comments can remain untouched while a sibling paragraph in the same
@@ -102,7 +104,7 @@ export function preserveRenderedSource(original: string, serialized: string): st
       // Consume matches even inside an already-restored block so a later copy
       // cannot reuse that source or take the wrong duplicate's spelling.
       if (left && !covered) {
-        const a = range(left, original, false), b = range(node, serialized, false);
+        const a = range(left, original), b = range(node, serialized);
         if (a && b) changes.push({ ...b, text: original.slice(a.from, a.to) });
       }
     }

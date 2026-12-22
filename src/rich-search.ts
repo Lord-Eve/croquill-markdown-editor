@@ -1,5 +1,7 @@
 import type { EditorView } from '@milkdown/kit/prose/view';
-import { parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter } from './fidelity';
+import { isBareHtmlBreak, parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter } from './fidelity';
+import { isEmptyRichParagraph } from './empty-paragraph-writer';
+import { isEmptyParagraph } from './empty-paragraphs';
 import { findSourceMatches, type SearchMatch, type SearchOptions } from './search-core';
 import { createSourceSegmentLookup, type SourceSegmentLookup } from './mode-position';
 
@@ -21,20 +23,26 @@ export class RichSearchPainter {
     const nodes = parseMarkdownAst(body).children;
     const segmentsAt = createSourceSegmentLookup(body, prefix.length);
     const protectedBlocks = preservedMarkdownBlocks(body);
-    const blocks: { from: number; to: number }[] = [];
+    // Empty paragraphs hold no match. Leave them out on both sides: the editor can already have
+    // more or fewer of them than the published source.
+    const blocks: { from: number; to: number; breakTag?: boolean }[] = [];
     for (const node of nodes) {
+      if (isEmptyParagraph(node)) continue;
       const from = node.position?.start.offset, to = node.position?.end.offset;
       if (from == null || to == null) continue;
       const opaque = protectedBlocks.find(block => from >= block.from && from < block.to);
       if (opaque) { if (from === opaque.from) blocks.push({ from: prefix.length + opaque.from, to: prefix.length + opaque.to }); }
-      else blocks.push({ from: prefix.length + from, to: prefix.length + to });
+      else blocks.push({ from: prefix.length + from, to: prefix.length + to, breakTag: node.type === 'html' && isBareHtmlBreak(node.value) });
     }
     const rich: { position: number; node: typeof view.state.doc }[] = [];
     view.state.doc.forEach((node, position) => rich.push({ node, position }));
     this.ranges = Array(matches.length);
     let richIndex = 0, matchIndex = 0;
     blocks.forEach(block => {
-      while (richIndex < rich.length - 1 && rich[richIndex].node.type.name === 'paragraph' && !rich[richIndex].node.content.size) richIndex++;
+      const firstEmpty = richIndex;
+      while (richIndex < rich.length - 1 && isEmptyRichParagraph(rich[richIndex].node)) richIndex++;
+      // A `<br />` line is a paragraph with that break, or an empty paragraph that keeps the tag.
+      if (block.breakTag && rich[richIndex]?.node.firstChild?.type.name !== 'hardbreak') richIndex = firstEmpty;
       const target = rich[richIndex++]; if (!target) return;
       const dom = view.nodeDOM(target.position); if (!(dom instanceof HTMLElement)) return;
       while (matchIndex < matches.length && matches[matchIndex].from < block.from) matchIndex++;

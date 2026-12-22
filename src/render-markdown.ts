@@ -308,6 +308,8 @@ export function renderMarkdownDom(doc: Document, container: HTMLElement, markdow
       case 'heading': case 'paragraph': case 'tableCell': {
         const el = element(node.type === 'heading' ? 'h' + node.depth : node.type === 'tableCell' ? 'td' : 'p');
         phrasing(el, node);
+        // An empty paragraph of the document keeps the height of its blank line.
+        if (node.type === 'paragraph' && !kids.length && node.position) el.append(element('br'));
         if (top && node.type === 'heading') headings.push(el);
         return el;
       }

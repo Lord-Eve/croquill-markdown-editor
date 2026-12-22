@@ -1,4 +1,7 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
+import { alertTypeOf } from './alert-types';
+import { isEmptyRichParagraph, lastContentIndex, settleEmptyParagraphs, settleWritten, takesCaretParagraph } from './empty-paragraph-writer';
+import { EMPTY_PARAGRAPH_MARK, isEmptyParagraph } from './empty-paragraphs';
 import { hasEquivalentMarkdownStructure, markdownNodeSignature, parseMarkdownAst, splitFrontmatter } from './fidelity';
 import { insertedItemNumbers, numberLike, orderedMarker } from './list-enter';
 
@@ -13,6 +16,10 @@ interface SourceNode {
 export interface PreserveOptions {
   /** Number items newly inserted into ordered lists by the list's own style (Enter in a list). */
   numberInsertedListItems?: boolean;
+  /** The file's line ending, for a part of it that has none of its own. */
+  lineEnding?: string;
+  /** Whether the opened file ended with a line ending. Undefined for an empty file. */
+  finalLineEnding?: boolean;
 }
 
 const start = (node: SourceNode) => node.position!.start.offset!;
@@ -51,13 +58,18 @@ function writtenBreak(parsed: RichNode, edited: RichNode): boolean {
 
 /** Markdown carries neither the generated heading ID nor Crepe's final caret paragraph. */
 export function matchesRichDocument(parsed: RichNode, edited: RichNode): boolean {
-  if (parsed.childCount !== edited.childCount && !(edited.childCount === parsed.childCount + 1 &&
-      edited.lastChild?.type.name === 'paragraph' && !edited.lastChild.content.size)) return false;
+  // A document of empty paragraphs alone is an empty file.
+  if (lastContentIndex(edited) < 0) return lastContentIndex(parsed) < 0;
+  if (parsed.childCount !== edited.childCount && !(edited.childCount === parsed.childCount + 1 && takesCaretParagraph(edited))) return false;
   function same(a: RichNode, b: RichNode): boolean {
     if (a.eq(b) || writtenBreak(a, b)) return true;
-    // Empty paragraphs serialize as `<br />`, which `parseHtmlBreaks` reparses as a bare-break paragraph.
-    if (a.type.name === 'paragraph' && b.type.name === 'paragraph' && b.childCount === 0 && a.childCount === 1 &&
+    // An empty paragraph that a blank line cannot keep is written as `<br />`, which
+    // `parseHtmlBreaks` reparses as a bare-break paragraph.
+    if (a.type.name === 'paragraph' && isEmptyRichParagraph(b) && a.childCount === 1 &&
         a.firstChild!.type.name === 'hardbreak' && a.firstChild!.attrs.croquillHtmlBreak === '<br />') return true;
+    // A protected block holds the blank space after it, which can follow a neighbour's edit.
+    if (a.type.name === 'croquill_raw_block' && a.type === b.type && a.attrs.kind === b.attrs.kind &&
+        String(a.attrs.value).trimEnd() === String(b.attrs.value).trimEnd()) return true;
     if (a.type !== b.type || a.isText || a.childCount !== b.childCount) return false;
     if (!sameNodeMarkup(a, b)) return false;
     for (let i = 0; i < a.childCount; i++) if (!same(a.child(i), b.child(i))) return false;
@@ -69,10 +81,15 @@ export function matchesRichDocument(parsed: RichNode, edited: RichNode): boolean
 
 /** Match unchanged siblings first, then pair replacements between those anchors.
  * Rich node identity distinguishes insertion/deletion among identically worded blocks;
- * within an unmatched gap, source signatures re-anchor split-recreated siblings past inserted breaks. */
-function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: unknown[], fallbackNew?: unknown[]): (number | undefined)[] {
-  const positions = new Map<unknown, number[]>();
+ * within an unmatched gap, source signatures re-anchor split-recreated siblings past inserted breaks.
+ * `blank` tells which old and new siblings are empty paragraphs, so an inserted or removed one does
+ * not shift the pairs of the blocks around it. All empty paragraphs have the same signature: a new one
+ * would claim any later old one and cut off the blocks in between, so only node identity anchors them. */
+function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: unknown[], fallbackNew?: unknown[],
+  blank?: { old: Blank[]; next: Blank[] }): (number | undefined)[] {
+  const positions = new Map<unknown, number[]>(), bySignature = !fallbackOld || !fallbackNew;
   for (let i = oldKeys.length - 1; i >= 0; i--) {
+    if (bySignature && blank?.old[i] === 'line') continue;
     const queue = positions.get(oldKeys[i]);
     if (queue) queue.push(i);
     else positions.set(oldKeys[i], [i]);
@@ -80,19 +97,43 @@ function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: un
   const result = new Array<number | undefined>(newKeys.length);
   let left = 0, right = 0;
   for (let i = 0; i <= newKeys.length; i++) {
-    const queue = positions.get(newKeys[i]);
+    const queue = bySignature && blank?.next[i] === 'line' ? undefined : positions.get(newKeys[i]);
     while (queue?.length && queue.at(-1)! < left) queue.pop();
     const anchor = i === newKeys.length ? oldKeys.length : queue?.pop();
     if (anchor === undefined) continue;
+    const sides = blank && { old: blank.old.slice(left, anchor), next: blank.next.slice(right, i) };
     if (fallbackOld && fallbackNew && anchor > left && i > right) {
-      const sub = correspondence(fallbackOld.slice(left, anchor), fallbackNew.slice(right, i));
+      const sub = correspondence(fallbackOld.slice(left, anchor), fallbackNew.slice(right, i), undefined, undefined, sides);
       for (let j = 0; j < sub.length; j++) if (sub[j] !== undefined) result[right + j] = left + sub[j]!;
+    } else if (sides && (sides.old.some(Boolean) || sides.next.some(Boolean))) {
+      pairByContent(sides.old, sides.next).forEach((old, j) => { if (old !== undefined) result[right + j] = left + old; });
     } else {
       for (let j = 0; j < Math.min(anchor - left, i - right); j++) result[right + j] = left + j;
     }
     if (i < newKeys.length) result[i] = anchor;
     left = anchor + 1;
     right = i + 1;
+  }
+  return result;
+}
+
+/** An empty paragraph: a blank line, or the `<br />` line that one was saved as. */
+type Blank = 'line' | 'tag' | undefined;
+const blankOf = (node: SourceNode): Blank => isEmptyParagraph(node) ? 'line' : isEmptyBreakHtml(node) ? 'tag' : undefined;
+
+/** Pair two runs of siblings in order: as many pairs as possible that both have content, then pairs
+ * of an empty paragraph with any sibling. */
+function pairByContent(old: Blank[], next: Blank[]): (number | undefined)[] {
+  const result = new Array<number | undefined>(next.length);
+  const content = (side: Blank[]) => side.flatMap((blank, i) => blank ? [] : [i]);
+  const oldContent = content(old), nextContent = content(next), pairs = Math.min(oldContent.length, nextContent.length);
+  let left = 0, right = 0;
+  for (let k = 0; k <= pairs; k++) {
+    const oldEnd = k < pairs ? oldContent[k] : old.length, nextEnd = k < pairs ? nextContent[k] : next.length;
+    for (let j = 0; j < Math.min(oldEnd - left, nextEnd - right); j++) result[right + j] = left + j;
+    if (k < pairs) result[nextEnd] = oldEnd;
+    left = oldEnd + 1;
+    right = nextEnd + 1;
   }
   return result;
 }
@@ -309,6 +350,10 @@ function renderParagraphEdit(
 
 const isEmptyBreakHtml = (node: SourceNode) => node.type === 'html' && node.value === '<br />';
 
+/** The quote markers of one source line, for a new line next to it. A list marker in front of them
+ * becomes the indentation of the item's following lines. */
+const quoteIndent = (prefix: string) => prefix.replace(/[^ \t>]/g, ' ');
+
 function renderSplitParagraphs(
   oldNode: SourceNode,
   newNodes: SourceNode[],
@@ -318,6 +363,7 @@ function renderSplitParagraphs(
   eol: string,
   containerType: string,
   containerGap: (prevRight: SourceNode, nextRight: SourceNode) => string,
+  isTitle: boolean,
 ): string | null {
   const oldLines = paragraphLines(oldNode, oldSrc, quoteDepth);
   const allNew = newNodes.map(node => paragraphLines(node, nextSrc, quoteDepth));
@@ -346,13 +392,15 @@ function renderSplitParagraphs(
   }
   let out = joinParts(firstParts, firstEols, eol);
 
-  const linePrefix = quoteMarkerPrefix(oldLines, splitIdx, quoteDepth);
+  const linePrefix = quoteMarkerPrefix(oldLines, splitIdx, quoteDepth) ?? (quoteDepth > 0 ? quoteIndent(oldLines[0].prefix) : null);
   const quoteSep = linePrefix !== null ? eol + linePrefix.replace(/[ \t]+$/, '') + eol : null;
 
   for (let p = 1; p < typedNew.length; p++) {
-    out += quoteSep ?? containerGap(newNodes[p - 1], newNodes[p]);
-    if (isEmptyBreakHtml(newNodes[p])) {
-      out += (quoteDepth > 0 ? (linePrefix ?? typedNew[p][0].prefix) : '') + '<br />';
+    const blank = isEmptyParagraph(newNodes[p]);
+    // The first line below an alert's `[!NOTE]` needs no separator to be a line of its own.
+    out += blank && isTitle && p === 1 ? eol : quoteSep ?? containerGap(newNodes[p - 1], newNodes[p]);
+    if (blank || isEmptyBreakHtml(newNodes[p])) {
+      out += (quoteDepth > 0 ? (linePrefix ?? typedNew[p][0].prefix) : '') + (blank ? EMPTY_PARAGRAPH_MARK : '<br />');
       continue;
     }
     const lines = typedNew[p];
@@ -398,22 +446,29 @@ function renderSplitParagraphs(
   return out;
 }
 
+/** What follows the last block of the document. An empty paragraph at the end is the line after the
+ * last line ending: a new one uses that line ending, and text in its place gets one again. */
+export function tailAfter(tail: string, wasEmpty: boolean, isEmpty: boolean, options: PreserveOptions, eol = options.lineEnding ?? '\n'): string {
+  if (isEmpty && !wasEmpty) return tail.replace(newline, '');
+  return wasEmpty && !isEmpty && options.finalLineEnding !== false && !newline.test(tail) ? eol + tail : tail;
+}
+
 /** Reuse the previous spelling inside a changed block. Offsets always belong to
  * their own parser input. A table's alignment row lives in the gap after its header. */
 export function preserveUntouchedSource(original: string, serialized: string, before: RichNode, after: RichNode,
   accept: (markdown: string) => boolean, options: PreserveOptions = {}): string {
   if (original === serialized) return serialized;
   const old = splitFrontmatter(original), next = splitFrontmatter(serialized);
-  if (old.prefix !== next.prefix) return serialized;
+  if (old.prefix !== next.prefix) return settleWritten(serialized, options.lineEnding ?? '\n', accept);
   const oldRoot: SourceNode = parseMarkdownAst(old.body), newRoot: SourceNode = parseMarkdownAst(next.body);
-  const eol = old.body.match(newline)?.[0] ?? old.prefix.match(newline)?.[0] ?? '\n';
+  const eol = old.body.match(newline)?.[0] ?? old.prefix.match(newline)?.[0] ?? options.lineEnding ?? '\n';
   const fresh = (node: SourceNode) => slice(next.body, node).replace(/\r\n|\r|\n/g, eol);
 
-  let wholeBlocksOnly = false;
+  let wholeBlocksOnly = false, recheckBlankLines = false;
   function render(a: SourceNode, b: SourceNode, oldRich?: RichNode, newRich?: RichNode, quoteDepth = 0): string {
     const raw = slice(old.body, a);
-    if (a.type !== b.type) return fresh(b);
     if (oldRich && oldRich === newRich) return raw;
+    if (a.type !== b.type) return fresh(b);
     if (wholeBlocksOnly && a.type !== 'root') return fresh(b);
     if (a.type !== 'root' && markdownNodeSignature(a, old.body) === markdownNodeSignature(b, next.body)) return raw;
     if (a.type === 'code' || a.type === 'math') return literalBlock(raw, a.value!, b.value!) ?? fresh(b);
@@ -423,7 +478,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     if (left?.some(unpositioned) || right?.some(unpositioned)) return fresh(b);
     if (a.type === 'root' && (!left?.length || !right?.length)) {
       const tail = left?.length ? old.body.slice(end(left.at(-1)!)) : old.body;
-      return right?.length ? next.body.slice(0, end(right.at(-1)!)).replace(/\r\n|\r|\n/g, eol) + tail : tail;
+      return right?.length ? next.body.slice(0, end(right.at(-1)!)).replace(/\r\n|\r|\n/g, eol) + rootTail(tail, left?.at(-1), right.at(-1)!) : tail;
     }
     if (a.type === 'tableCell' && (!left?.length || !right?.length)) {
       const from = left?.length ? start(left[0]) - start(a) : /^\|?[ \t]*/.exec(raw)![0].length;
@@ -453,10 +508,15 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     const aligned = sequence && oldRich?.type.name !== 'croquill_alert' && newRich?.type.name !== 'croquill_alert' &&
       richChildren(oldRich, left.length) && richChildren(newRich, right.length);
     const sigs = (nodes: SourceNode[], text: string) => nodes.map(node => markdownNodeSignature(node, text));
+    const oldSigs = sigs(left, old.body), nextSigs = sigs(right, next.body);
+    // Extra blank lines are paragraphs only in these two containers (src/empty-paragraphs.ts).
+    const flow = a.type === 'root' || a.type === 'blockquote';
+    const blank = flow ? { old: left.map(isEmptyParagraph), next: right.map(isEmptyParagraph) } : undefined;
+    const pairs = flow ? { old: left.map(blankOf), next: right.map(blankOf) } : undefined;
     const map = aligned
       ? correspondence(Array.from({ length: left.length }, (_, i) => oldRich!.child(i)),
-          Array.from({ length: right.length }, (_, i) => newRich!.child(i)), sigs(left, old.body), sigs(right, next.body))
-      : correspondence(sigs(left, old.body), sigs(right, next.body));
+          Array.from({ length: right.length }, (_, i) => newRich!.child(i)), oldSigs, nextSigs, pairs)
+      : correspondence(oldSigs, nextSigs, undefined, undefined, pairs);
     if (!sequence && left.length !== right.length) {
       // Keep the fences of a heading or the padding and pipes of a table cell.
       if (['heading', 'tableCell'].includes(a.type)) return old.body.slice(start(a), start(left[0])) +
@@ -467,8 +527,56 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       /[ \t]*$/.exec(old.body.slice(i ? end(left[i - 1]) : 0, start(left[i])))![0] : '';
     const gap = (i: number) => old.body.slice(end(left[i - 1]), start(left[i]) - indent(i).length);
     const newlines = (s: string) => s.match(/\r\n|\r|\n/g)?.length ?? 0;
+    // An alert's `[!NOTE]` on a line of its own. The content starts on the next line.
+    const hasTitle = (quote: SourceNode, first: SourceNode, text: string) =>
+      quote.type === 'blockquote' && !!alertTypeOf(quote, text) && /^\[![A-Z]+\][ \t]*$/.test(slice(text, first));
+    const titled = hasTitle(b, right[0], next.body), oldTitled = hasTitle(a, left[0], old.body);
+    /** Quote markers in front of a new line at `i`: those of the nearest old line before it, else after it. */
+    const markers = (i: number): string | null => {
+      if (a.type !== 'blockquote') return '';
+      const near = (at: number | undefined) => at !== undefined && !isEmptyParagraph(left[at]);
+      let k = i - 1;
+      while (k >= 0 && !near(map[k])) k--;
+      const before = k >= 0;
+      if (!before) for (k = i; k < right.length && !near(map[k]);) k++;
+      if (k === right.length) return null;
+      const node = left[map[k]!], lines = before && node.type === 'paragraph' ? paragraphLines(node, old.body, nextQuoteDepth) : null;
+      const last = lines && quoteMarkerPrefix(lines, lines.length - 1, nextQuoteDepth);
+      return last ?? quoteIndent(old.body.slice(lineStart(start(node)), start(node)));
+    };
+    let tail = old.body.slice(end(left.at(-1)!), end(a));
+    /** A protected block keeps all blank lines after it, where any other block has empty paragraphs.
+     * The lines right below an alert's title stay there, too. */
+    const ownsGap = (at: number | undefined) => {
+      if (at === undefined || !blank || blank.old[at]) return false;
+      if (at + 1 === left.length) return a.type === 'root' && newlines(tail) > 1;
+      return oldTitled && at === 0 || !blank.old[at + 1] && newlines(gap(at + 1)) > 3;
+    };
+    const blankLine = (prefix: string) => eol + prefix.replace(/[ \t]+$/, '');
+    /** An empty paragraph is a blank line of its own, so both its neighbours need a blank line too.
+     * Tight neighbours such as a heading and the paragraph right below it get one. */
+    const keptGap = (i: number) => {
+      if (map[i - 1] !== map[i]! - 1 && ownsGap(map[i]! - 1)) return insertedGap(i, right[i - 1], right[i]);
+      const text = gap(map[i]!), missing = 2 - newlines(text);
+      if (!blank || missing <= 0 || !blank.next[i] && !blank.next[i - 1] || titled && i === 1) return text;
+      return blankLine(markers(i) ?? '>').repeat(missing) + text;
+    };
+    /** The nearest block with content on one side of an old blank line is not the one it was. */
+    const newNeighbour = (i: number, step: 1 | -1) => {
+      let from = map[i]! + step, to = i + step;
+      while (blank!.old[from]) from += step;
+      while (blank!.next[to]) to += step;
+      return oldSigs[from] !== nextSigs[to];
+    };
     const insertedGap = (i: number, prevRight: SourceNode, nextRight: SourceNode) => {
       const nextGap = next.body.slice(end(prevRight), start(nextRight)).replace(/\r\n|\r|\n/g, eol);
+      if (flow) {
+        const before = map[i - 1];
+        if (ownsGap(before)) return before! + 1 < left.length ? gap(before! + 1) : tail;
+        // Always one blank line: an old gap with more of them holds empty paragraphs of its own.
+        const prefix = markers(i);
+        if (prefix !== null) return titled && prevRight === right[0] ? eol + prefix : blankLine(prefix) + eol + prefix;
+      }
       const sampleGap = sequence && left.length > 1 ? gap(Math.min((map[i - 1] ?? 0) + 1, left.length - 1)) : undefined;
       return sampleGap !== undefined && (a.type === 'list' || newlines(sampleGap) >= newlines(nextGap)) ? sampleGap : nextGap;
     };
@@ -482,8 +590,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       if (parts.length < 5 || parts.slice(2, -1).some((part, k) => k % 2 === 0 && !/^[ \t>]*$/.test(part))) return text;
       return parts[0] + parts[1] + parts.at(-1);
     };
-    let result = old.body.slice(start(a), start(left[0]) - indent(0).length);
-    let tail = old.body.slice(end(left.at(-1)!), end(a));
+    let result = leading(left, map[0] ?? 0);
     const numbering = !wholeBlocksOnly && options.numberInsertedListItems && a.type === 'list' && a.ordered && b.ordered
       ? listNumbering(left, map) : null;
     // One list has one marker character (`-`, `*` or `+`, or the `.` / `)` after a number).
@@ -503,18 +610,19 @@ export function preserveUntouchedSource(original: string, serialized: string, be
           result += left.length > 1 ? gap(1) : tail + eol;
           if (left.length === 1) tail = '';
         } else if (a.type === 'table') result += at !== undefined && at > 1 ? gap(at) : eol;
-        else if (at !== undefined && at > 0) result += a.type === 'listItem' ? itemGap(gap(at), i) : gap(at);
+        else if (at !== undefined && at > 0) result += a.type === 'listItem' ? itemGap(gap(at), i) : keptGap(i);
         else result += insertedGap(i, right[i - 1], right[i]);
       }
       if (!wholeBlocksOnly && at !== undefined && ['root', 'blockquote', 'listItem'].includes(a.type) &&
-          left[at].type === 'paragraph' && right[i].type === 'paragraph') {
+          left[at].type === 'paragraph' && right[i].type === 'paragraph' &&
+          !(blank && (blank.old[at] || blank.next[i])) && !(oldTitled && at === 0)) {
         let k = i;
         while (k + 1 < right.length && map[k + 1] === undefined &&
             (right[k + 1].type === 'paragraph' || isEmptyBreakHtml(right[k + 1]))) k++;
         if (k > i) {
           const splitText = renderSplitParagraphs(
             left[at], right.slice(i, k + 1), old.body, next.body, nextQuoteDepth, eol, a.type,
-            (prevR, nextR) => insertedGap(i + 1, prevR, nextR),
+            (prevR, nextR) => insertedGap(i + 1, prevR, nextR), titled && i === 0,
           );
           if (splitText !== null) {
             result += indent(at) + splitText;
@@ -548,12 +656,58 @@ export function preserveUntouchedSource(original: string, serialized: string, be
           }
         }
       }
-      const template = at ?? (a.type === 'table' || a.type === 'list' ? map[i - 1] ?? 0 : undefined);
+      // The blank line stays, but it can need a `<br />` now, e.g. when the text between it and a
+      // second list is gone. The mark lets the writer decide that again.
+      if (recheckBlankLines && blank && at !== undefined && blank.old[at] && blank.next[i] && (newNeighbour(i, -1) || newNeighbour(i, 1))) {
+        result += fresh(right[i]);
+        continue;
+      }
+      const template = at ?? (a.type === 'table' || a.type === 'list' ? map[i - 1] ?? 0 : splitList(left, i));
       if (at !== undefined) result += indent(at);
+      // Text typed into a blank line of a quote gets the space its neighbours have after the marker.
+      if (blank && at !== undefined && blank.old[at] && !blank.next[i] && a.type === 'blockquote') {
+        const from = start(left[at]), own = quoteIndent(old.body.slice(lineStart(from), from)), full = markers(i);
+        if (full?.startsWith(own)) result += full.slice(own.length);
+      }
       result += item(template === undefined ? fresh(right[i]) : render(left[template], right[i],
         aligned ? oldRich!.child(template) : undefined, aligned ? newRich!.child(i) : undefined, nextQuoteDepth), i);
     }
+    if (a.type === 'root') {
+      if (map.at(-1) !== left.length - 1 && ownsGap(left.length - 1)) tail = eol;
+      // An empty paragraph that keeps its `<br />` line ends like any other line.
+      if (!(blank!.next.at(-1) && result.endsWith('<br />'))) tail = rootTail(tail, left.at(-1), right.at(-1)!);
+    }
     return result + tail;
+
+    /** What comes before the first block, old block `first`. The old blocks in front of it are gone. */
+    function leading(left: SourceNode[], first: number): string {
+      const to = start(left[first]) - indent(first).length;
+      const emptyOnly = !!blank && first > 0 && blank.old.slice(0, first).every(Boolean);
+      if (!first || a.type !== 'blockquote' && !emptyOnly) return old.body.slice(start(a), start(left[0]) - indent(0).length);
+      // An empty paragraph takes its two line endings along. Any other one stays.
+      const lines = old.body.slice(emptyOnly ? start(left[0]) : lineStart(to), to).split(/(\r\n|\r|\n)/);
+      const text = lines.slice(emptyOnly ? 4 * first : 0).join('');
+      if (a.type === 'root') return text;
+      // The markers of the outer quotes on this first line are already there.
+      let own = -1;
+      for (let depth = 0; depth <= quoteDepth; depth++) own = text.indexOf('>', own + 1);
+      return text.slice(Math.max(0, own));
+    }
+
+    /** Leaving a list in the middle splits it. The second list keeps the source of its untouched items. */
+    function splitList(left: SourceNode[], i: number): number | undefined {
+      if (!aligned || !flow || right![i].type !== 'list') return undefined;
+      const items = new Set(newRich!.child(i).content.content);
+      const from = map.slice(0, i).reverse().find(at => at !== undefined && left[at].type === 'list');
+      return from !== undefined && oldRich!.child(from).content.content.some(item => items.has(item)) ? from : undefined;
+    }
+  }
+  function rootTail(tail: string, oldLast: SourceNode | undefined, newLast: SourceNode): string {
+    if (!oldLast && !tail && !options.finalLineEnding) return tail;
+    return tailAfter(tail, !oldLast ? !tail : isEmptyParagraph(oldLast), isEmptyParagraph(newLast), options, eol);
+  }
+  function lineStart(offset: number): number {
+    return Math.max(old.body.lastIndexOf('\n', offset - 1), old.body.lastIndexOf('\r', offset - 1)) + 1;
   }
   function listNumbering(items: SourceNode[], map: (number | undefined)[]) {
     const markers = items.map(node => orderedMarker(old.body.slice(start(node))));
@@ -561,12 +715,15 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     const numbers = insertedItemNumbers(markers.map(marker => marker!.number), map);
     return numbers && { numbers, delimiter: markers[0]!.delimiter };
   }
-  function verified(candidate: string) {
-    return candidate === serialized || hasEquivalentMarkdownStructure(candidate, serialized) && accept(candidate);
-  }
-  const candidate = old.prefix + render(oldRoot, newRoot, before, after);
-  if (verified(candidate)) return candidate;
-  wholeBlocksOnly = true;
-  const blocks = old.prefix + render(oldRoot, newRoot, before, after);
-  return blocks !== candidate && verified(blocks) ? blocks : serialized;
+  const tried = new Set<string>();
+  const attempt = () => {
+    const candidate = old.prefix + render(oldRoot, newRoot, before, after);
+    if (tried.has(candidate)) return null;
+    tried.add(candidate);
+    if (candidate === serialized && !candidate.includes(EMPTY_PARAGRAPH_MARK)) return candidate;
+    return settleEmptyParagraphs(candidate, serialized, eol, accept);
+  };
+  const recheck = () => { recheckBlankLines = true; return attempt(); };
+  const wholeBlocks = () => { wholeBlocksOnly = true; return attempt(); };
+  return attempt() ?? recheck() ?? wholeBlocks() ?? settleWritten(serialized, eol, accept);
 }

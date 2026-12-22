@@ -108,11 +108,11 @@ describe('Shift+Enter blank lines, list markers and Tab numbering through the re
   // Section 4 A: [original, needle, caret at the needle's start, keys, after the keys, caret after, typed, after typing].
   const splitCases: [string, string, boolean, string[], string, [string, number], string, string][] = [
     // The first press at the end writes a trailing `<br />` (unchanged); the second splits, as Enter after "甲" does.
-    ['甲\n', '甲', false, ['Shift+Enter', 'Shift+Enter'], '甲\n', ['', 0], '乙', '甲\n\n乙\n'],
+    ['甲\n', '甲', false, ['Shift+Enter', 'Shift+Enter'], '甲\n\n', ['', 0], '乙', '甲\n\n乙\n'],
     ['甲\n乙\n', '甲', false, ['Shift+Enter'], '甲\n\n乙\n', ['乙', 0], '丙', '甲\n\n丙乙\n'],
     ['甲\n乙\n', '乙', true, ['Shift+Enter'], '甲\n\n乙\n', ['乙', 0], '丙', '甲\n\n丙乙\n'],
     ['甲\n乙\n丙\n', '乙', false, ['Shift+Enter'], '甲\n乙\n\n丙\n', ['丙', 0], '', ''],
-    ['>甲\n', '甲', false, ['Shift+Enter', 'Shift+Enter'], '>甲\n>\n><br />\n', ['', 0], '乙', '>甲\n>\n>乙\n'],
+    ['>甲\n', '甲', false, ['Shift+Enter', 'Shift+Enter'], '>甲\n>\n>\n', ['', 0], '乙', '>甲\n>\n>乙\n'],
     ['>甲\n>乙\n', '甲', false, ['Shift+Enter'], '>甲\n>\n>乙\n', ['乙', 0], '丙', '>甲\n>\n>丙乙\n'],
     ['>>甲\n>>乙\n', '甲', false, ['Shift+Enter'], '>>甲\n>>\n>>乙\n', ['乙', 0], '丙', '>>甲\n>>\n>>丙乙\n'],
     ['> 甲\n> 乙\n', '甲', false, ['Shift+Enter'], '> 甲\n>\n> 乙\n', ['乙', 0], '丙', '> 甲\n>\n> 丙乙\n'],
