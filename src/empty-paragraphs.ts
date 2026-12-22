@@ -69,7 +69,8 @@ const everySecond = (lines: FlowNode[], first: number, count: number) =>
  * before the first or after the last block, both rounded down. An odd line ending stays in front of
  * the next block. */
 function withEmptyParagraphs(node: FlowNode, source: string): { children: FlowNode[]; added: FlowNode[] } {
-  const children = node.children!.map(child => child.type === 'html' && child.value === EMPTY_PARAGRAPH_MARK
+  // The value of an HTML block includes the spaces in front of it, e.g. in a quote with indented lines.
+  const children = node.children!.map(child => child.type === 'html' && child.value?.trim() === EMPTY_PARAGRAPH_MARK
     ? emptyParagraph(child.position!.start, child.position!.end) : child);
   const quoted = node.type === 'blockquote', { start, end } = node.position!;
   const from = quoted ? start : { line: 1, column: 1, offset: 0 }, to = quoted ? end.offset : source.length;

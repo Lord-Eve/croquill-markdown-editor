@@ -83,11 +83,13 @@ export function matchesRichDocument(parsed: RichNode, edited: RichNode): boolean
  * Rich node identity distinguishes insertion/deletion among identically worded blocks;
  * within an unmatched gap, source signatures re-anchor split-recreated siblings past inserted breaks.
  * `blank` tells which old and new siblings are empty paragraphs, so an inserted or removed one does
- * not shift the pairs of the paragraphs around it. */
+ * not shift the pairs of the blocks around it. All empty paragraphs have the same signature: a new one
+ * would claim any later old one and cut off the blocks in between, so only node identity anchors them. */
 function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: unknown[], fallbackNew?: unknown[],
-  blank?: { old: boolean[]; next: boolean[] }): (number | undefined)[] {
-  const positions = new Map<unknown, number[]>();
+  blank?: { old: Blank[]; next: Blank[] }): (number | undefined)[] {
+  const positions = new Map<unknown, number[]>(), bySignature = !fallbackOld || !fallbackNew;
   for (let i = oldKeys.length - 1; i >= 0; i--) {
+    if (bySignature && blank?.old[i] === 'line') continue;
     const queue = positions.get(oldKeys[i]);
     if (queue) queue.push(i);
     else positions.set(oldKeys[i], [i]);
@@ -95,7 +97,7 @@ function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: un
   const result = new Array<number | undefined>(newKeys.length);
   let left = 0, right = 0;
   for (let i = 0; i <= newKeys.length; i++) {
-    const queue = positions.get(newKeys[i]);
+    const queue = bySignature && blank?.next[i] === 'line' ? undefined : positions.get(newKeys[i]);
     while (queue?.length && queue.at(-1)! < left) queue.pop();
     const anchor = i === newKeys.length ? oldKeys.length : queue?.pop();
     if (anchor === undefined) continue;
@@ -103,7 +105,7 @@ function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: un
     if (fallbackOld && fallbackNew && anchor > left && i > right) {
       const sub = correspondence(fallbackOld.slice(left, anchor), fallbackNew.slice(right, i), undefined, undefined, sides);
       for (let j = 0; j < sub.length; j++) if (sub[j] !== undefined) result[right + j] = left + sub[j]!;
-    } else if (sides && anchor - left !== i - right && (sides.old.includes(true) || sides.next.includes(true))) {
+    } else if (sides && (sides.old.some(Boolean) || sides.next.some(Boolean))) {
       pairByContent(sides.old, sides.next).forEach((old, j) => { if (old !== undefined) result[right + j] = left + old; });
     } else {
       for (let j = 0; j < Math.min(anchor - left, i - right); j++) result[right + j] = left + j;
@@ -115,11 +117,15 @@ function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: un
   return result;
 }
 
+/** An empty paragraph: a blank line, or the `<br />` line that one was saved as. */
+type Blank = 'line' | 'tag' | undefined;
+const blankOf = (node: SourceNode): Blank => isEmptyParagraph(node) ? 'line' : isEmptyBreakHtml(node) ? 'tag' : undefined;
+
 /** Pair two runs of siblings in order: as many pairs as possible that both have content, then pairs
  * of an empty paragraph with any sibling. */
-function pairByContent(old: boolean[], next: boolean[]): (number | undefined)[] {
+function pairByContent(old: Blank[], next: Blank[]): (number | undefined)[] {
   const result = new Array<number | undefined>(next.length);
-  const content = (side: boolean[]) => side.flatMap((blank, i) => blank ? [] : [i]);
+  const content = (side: Blank[]) => side.flatMap((blank, i) => blank ? [] : [i]);
   const oldContent = content(old), nextContent = content(next), pairs = Math.min(oldContent.length, nextContent.length);
   let left = 0, right = 0;
   for (let k = 0; k <= pairs; k++) {
@@ -506,10 +512,11 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     // Extra blank lines are paragraphs only in these two containers (src/empty-paragraphs.ts).
     const flow = a.type === 'root' || a.type === 'blockquote';
     const blank = flow ? { old: left.map(isEmptyParagraph), next: right.map(isEmptyParagraph) } : undefined;
+    const pairs = flow ? { old: left.map(blankOf), next: right.map(blankOf) } : undefined;
     const map = aligned
       ? correspondence(Array.from({ length: left.length }, (_, i) => oldRich!.child(i)),
-          Array.from({ length: right.length }, (_, i) => newRich!.child(i)), oldSigs, nextSigs, blank)
-      : correspondence(oldSigs, nextSigs, undefined, undefined, blank);
+          Array.from({ length: right.length }, (_, i) => newRich!.child(i)), oldSigs, nextSigs, pairs)
+      : correspondence(oldSigs, nextSigs, undefined, undefined, pairs);
     if (!sequence && left.length !== right.length) {
       // Keep the fences of a heading or the padding and pipes of a table cell.
       if (['heading', 'tableCell'].includes(a.type)) return old.body.slice(start(a), start(left[0])) +
@@ -667,7 +674,8 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     }
     if (a.type === 'root') {
       if (map.at(-1) !== left.length - 1 && ownsGap(left.length - 1)) tail = eol;
-      tail = rootTail(tail, left.at(-1), right.at(-1)!);
+      // An empty paragraph that keeps its `<br />` line ends like any other line.
+      if (!(blank!.next.at(-1) && result.endsWith('<br />'))) tail = rootTail(tail, left.at(-1), right.at(-1)!);
     }
     return result + tail;
 

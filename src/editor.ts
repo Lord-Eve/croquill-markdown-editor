@@ -795,7 +795,8 @@ export class MarkdownSurface {
       const i = $from.index(0), ranges = this.blockIndex?.ranges;
       if ($from.depth === 1 && ranges?.[i]) {
         const { from, to } = ranges[i];
-        return { text: raw.slice(from, to), tail: raw.slice(to, ranges[i + 1]?.from).match(/^[\r\n \t]*/)![0] };
+        // The source of an empty paragraph can be a `<br />` line. That is its spelling, not text.
+        return { text: paragraph.childCount ? raw.slice(from, to) : '', tail: raw.slice(to, ranges[i + 1]?.from).match(/^[\r\n \t]*/)![0] };
       }
       const text = paragraph.content.content.every(child => child.isText && !child.marks.length) ? paragraph.textContent :
         this.writeRichBody(view.state.doc.type.create(null, paragraph)).replace(/\n$/, '');

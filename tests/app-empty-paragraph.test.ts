@@ -218,6 +218,25 @@ describe('empty paragraphs as blank lines through the real app', () => {
     ['甲\n\n<div>子</div>\n\n\n\n', { empty: -1 }, [], '', '丙', '甲\n\n<div>子</div>\n\n\n\n丙\n'],
     // An old blank line needs the tag once its neighbours are two lists. All else stays as it was.
     ['* 甲\n\n\n\n丙\n\n* 乙\n', { before: '丙' }, ['Delete', 'Backspace'], '* 甲\n\n<br />\n\n* 乙\n', '', ''],
+    // PR #21 review, round 1. Blocks pair up by their text alone here: an HTML block across blank lines
+    // or an alert. A new empty paragraph must not pair with an old one further down.
+    ['<details>\n\n里面\n\n</details>\n\n甲\n\n乙  \n丙\n\n* 项\n\n\n\n丁\n', { after: '甲' }, ['Enter'],
+      '<details>\n\n里面\n\n</details>\n\n甲\n\n\n\n乙  \n丙\n\n* 项\n\n\n\n丁\n', '戊', '<details>\n\n里面\n\n</details>\n\n甲\n\n戊\n\n乙  \n丙\n\n* 项\n\n\n\n丁\n'],
+    ['> [!NOTE]\n> 甲\n>\n> 乙  \n> 丙\n>\n>\n>\n> 丁\n', { after: '甲' }, ['Enter'],
+      '> [!NOTE]\n> 甲\n>\n>\n>\n> 乙  \n> 丙\n>\n>\n>\n> 丁\n', '戊', '> [!NOTE]\n> 甲\n>\n> 戊\n>\n> 乙  \n> 丙\n>\n>\n>\n> 丁\n'],
+    ['> [!NOTE]\n> 甲\n>\n> * 乙\n>\n>\n>\n> 丁\n', { after: '甲' }, ['Enter'],
+      '> [!NOTE]\n> 甲\n>\n>\n>\n> * 乙\n>\n>\n>\n> 丁\n', '戊', '> [!NOTE]\n> 甲\n>\n> 戊\n>\n> * 乙\n>\n>\n>\n> 丁\n'],
+    ['---\na: 1\n---\n\n甲\n\n* 项\n\n\n\n<details>\n\n里面\n\n</details>\n', { after: '甲' }, ['Enter'],
+      '---\na: 1\n---\n\n甲\n\n\n\n* 项\n\n\n\n<details>\n\n里面\n\n</details>\n', '戊', '---\na: 1\n---\n\n甲\n\n戊\n\n* 项\n\n\n\n<details>\n\n里面\n\n</details>\n'],
+    ['<details>\n\n里\n\n</details>\n\n甲\n\n| a | b |\n| - | - |\n| 一二三 | 二 |\n\n\n\n* 项\n', { after: '甲' }, ['Enter'],
+      '<details>\n\n里\n\n</details>\n\n甲\n\n\n\n| a | b |\n| - | - |\n| 一二三 | 二 |\n\n\n\n* 项\n', '戊', '<details>\n\n里\n\n</details>\n\n甲\n\n戊\n\n| a | b |\n| - | - |\n| 一二三 | 二 |\n\n\n\n* 项\n'],
+    // The `<br />` line of an empty paragraph does not pair with the text after it either.
+    ['<details>\n\n里\n\n</details>\n\n甲  \n乙\n\n* 项\n', { before: '甲' }, ['Enter'],
+      '<details>\n\n里\n\n</details>\n\n<br />\n\n甲  \n乙\n\n* 项\n', '戊', '<details>\n\n里\n\n</details>\n\n<br />\n\n戊甲  \n乙\n\n* 项\n'],
+    // Backspace joins an empty paragraph to the HTML block above: its `<br />` line is not text.
+    ['<div>子</div>\n\n甲\n\n乙\n', { after: '甲' }, ['Backspace', 'Backspace'], '<div>子</div>\n\n乙\n', '', ''],
+    ['<details>\n\n里\n\n</details>\n\n甲\n\n* 项\n\n乙\n', { after: '甲' }, ['Backspace', 'Backspace'], '<details>\n\n里\n\n</details>\n\n* 项\n\n乙\n', '', ''],
+    ['<details>\n\n里\n\n</details>\n\n甲\n\n\n\n* 项\n\n乙\n', { after: '甲' }, ['Backspace', 'Backspace'], '<details>\n\n里\n\n</details>\n\n<br />\n\n* 项\n\n乙\n', '', ''],
     // A new line in a CRLF file, published for the changed block alone.
     ['甲乙\r\n\r\n丁\r\n', { after: '甲' }, ['Enter'], '甲\r\n\r\n乙\r\n\r\n丁\r\n', '丙', '甲\r\n\r\n丙乙\r\n\r\n丁\r\n'],
   ];
@@ -303,6 +322,21 @@ describe('empty paragraphs as blank lines through the real app', () => {
     await page.keyboard.press('Enter');
     await waitAutoSerialize();
     expect(await text()).toBe(both.replace('- 丁\n\n', '- 丁\n\n\n\n'));
+  }, 30000);
+
+  it.each([
+    ['quote lines without indentation', '>甲\n>乙'], ['indented quote lines', '>甲\n>   乙'],
+  ])('keeps all other lines and the last line ending next to a saved tag: %s', async (_name, quote) => {
+    const head = '* 首\n\n<details>\n\n里\n\n</details>\n\n', tail = '\n>\n>尾  \n>巴\n\n<div>子</div>\n';
+    await openAt(head + quote + tail, { empty: -1 });
+    await page.keyboard.press('Enter');
+    await waitAutoSerialize();
+    expect(await text()).toBe(head + quote + tail + '\n<br />\n');
+    await place({ after: '乙' });
+    await page.keyboard.press('Enter');
+    await waitAutoSerialize();
+    expect(await text()).toBe(head + quote + '\n>\n>' + tail + '\n<br />\n');
+    expect(await reopensAsEditor(await text())).toBe(true);
   }, 30000);
 
   it('keeps untouched spelling around a new empty paragraph', async () => {
