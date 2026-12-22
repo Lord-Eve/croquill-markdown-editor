@@ -53,10 +53,11 @@ describe('saving trailing hard breaks', () => {
       });
       // Work order 16 A: in a paragraph, a Shift+Enter that would leave a second empty line at the
       // end splits the paragraph instead, as official Typora does. A press in the new empty
-      // paragraph is a press at its start and still writes a break.
+      // paragraph is a press at its start and still writes a break. Work order 17: that empty
+      // paragraph is saved as a blank line.
       const split = context === 'paragraph' ? ({
-        '|2': { saved: '内容\n', count: 0 },
-        '<BR/>|1': { saved: '内容\n', count: 0 },
+        '|2': { saved: '内容\n\n', count: 0 },
+        '<BR/>|1': { saved: '内容\n\n', count: 0 },
         '<BR/>|2': { saved: '内容\n\n<br />\n', count: 1 },
       } as Record<string, { saved: string; count: number }>)[originalBreak + '|' + presses] : undefined;
       expect(result.saved).toBe(split?.saved ?? original.replace('内容' + originalBreak, '内容' + originalBreak + '<br />'.repeat(presses)));

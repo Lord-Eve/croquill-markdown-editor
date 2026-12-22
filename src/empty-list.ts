@@ -1,3 +1,4 @@
+import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
 import type { Ctx } from '@milkdown/kit/ctx';
 import { extendListItemSchemaForTask } from '@milkdown/kit/preset/gfm';
@@ -55,7 +56,8 @@ export function preserveEmptyListSource(original: string, serialized: string): s
   if (original === serialized) return serialized;
   // Match editable lists in the same grammar as the editor. List-looking
   // lines inside a math block belong to the formula.
-  const before = listsOf(parseMarkdownAst(original) as ListNode), after = listsOf(parseMarkdownAst(serialized) as ListNode);
+  const originalTree = parseMarkdownAst(original), serializedTree = parseMarkdownAst(serialized);
+  const before = listsOf(originalTree as ListNode), after = listsOf(serializedTree as ListNode);
   if (before.length !== after.length) return serialized;
   const changes: { from: number; to: number; text: string }[] = [];
   for (let index = 0; index < before.length; index++) {
@@ -65,9 +67,8 @@ export function preserveEmptyListSource(original: string, serialized: string): s
     if (b?.start.offset != null && changes.some(change => b.start.offset! >= change.from && b.end.offset! <= change.to)) continue;
     if (hasEmptyItem(left.node) && JSON.stringify(semantic(left.node)) === JSON.stringify(semantic(right.node)) &&
         a?.start.offset != null && a.end.offset != null && b?.start.offset != null && b.end.offset != null) {
-      const oldTail = /^[ \t\r\n]*/.exec(original.slice(a.end.offset))![0];
-      const newTail = /^[ \t\r\n]*/.exec(serialized.slice(b.end.offset))![0];
-      changes.push({ from: b.start.offset, to: b.end.offset + newTail.length, text: original.slice(a.start.offset, a.end.offset) + oldTail });
+      changes.push({ from: b.start.offset, to: separatorEnd(serialized, b.end.offset, serializedTree),
+        text: original.slice(a.start.offset, separatorEnd(original, a.end.offset, originalTree)) });
       continue;
     }
     const headingList = [left, right].some(list => list.node.children?.some(item => item.children?.[0]?.type === 'heading'));

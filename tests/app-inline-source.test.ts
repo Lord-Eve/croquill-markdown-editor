@@ -310,9 +310,10 @@ describe('inline Markdown as source text through the real app', () => {
     expect(await markdown()).toBe('前 **加粗*斜***\n\n***体*文字** 后\n');
     const rendered = await page.evaluate(() => [...document.querySelectorAll('#rich-root p')].map(node => [...node.querySelectorAll('strong')].map(strong => strong.textContent).join('')));
     expect(rendered.slice(0, 2)).toEqual(['加粗*斜*', '*体*文字']);
-    // Enter at the edge of a span, or in plain text, adds nothing.
+    // Enter at the edge of a span, or in plain text, adds nothing but the blank line of the new
+    // empty paragraph (work order 17).
     await caret('后', 1); await page.keyboard.press('Enter'); await settle();
-    expect(await markdown()).toBe('前 **加粗*斜***\n\n***体*文字** 后\n');
+    expect(await markdown()).toBe('前 **加粗*斜***\n\n***体*文字** 后\n\n');
   }, 30000);
 
   it('turns typed link syntax into a link, but not inside code or after a backslash', async () => {

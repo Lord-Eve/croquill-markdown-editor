@@ -5,6 +5,7 @@ import type { Node as PMNode, ResolvedPos } from '@milkdown/kit/prose/model';
 import { NodeSelection, Plugin, PluginKey, Selection, TextSelection, type EditorState as PMState } from '@milkdown/kit/prose/state';
 import type { EditorView as PMView } from '@milkdown/kit/prose/view';
 import { addTimer } from '@milkdown/kit/utils';
+import { isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { splitFrontmatter } from './fidelity';
 import { parsePositionedRichMarkdown } from './rich-markdown';
 import { normalizedOffset, sourceOffset } from './search-core';
@@ -79,10 +80,6 @@ type PmToken =
   | { kind: 'inline_raw'; raw: string; pmFrom: number; pmTo: number }
   | { kind: 'footnote_ref'; label: string; pmFrom: number; pmTo: number }
   | { kind: 'inline_node'; node: PMNode; pmFrom: number; pmTo: number };
-
-function isEmptyParagraphPm(node: PMNode): boolean {
-  return node.type.name === 'paragraph' && node.content.size === 0;
-}
 
 function collectPmTokens(node: PMNode): PmToken[] {
   const tokens: PmToken[] = [];
@@ -447,10 +444,7 @@ export function buildDocumentAlignment(raw: string, richDoc: PMNode): DocumentAl
     pmParent.forEach((child, offset) => pmChildren.push({ node: child, pos: pmContentStart + offset }));
 
     // Crepe appends a caret paragraph after a final non-paragraph, non-heading node.
-    const last = pmChildren.at(-1);
-    const beforeLast = pmChildren.at(-2)?.node.type.name;
-    const trailing = astParent === null && pmChildren.length === astChildren.length + 1 &&
-      last && isEmptyParagraphPm(last.node) && beforeLast && !['paragraph', 'heading'].includes(beforeLast)
+    const trailing = astParent === null && pmChildren.length === astChildren.length + 1 && takesCaretParagraph(pmParent)
       ? pmChildren.pop() : undefined;
 
     function appendEmptyParagraph(child: (typeof pmChildren)[number], start: number, end: number): void {
@@ -469,10 +463,10 @@ export function buildDocumentAlignment(raw: string, richDoc: PMNode): DocumentAl
     }
 
     // Empty list items and empty documents have a synthetic paragraph too.
-    if (astChildren.length === 0 && pmChildren.length === 1 && isEmptyParagraphPm(pmChildren[0].node)) {
+    if (astChildren.length === 0 && pmChildren.every(child => isEmptyRichParagraph(child.node))) {
       const parentEnd = astParent?.position?.end?.offset ?? body.length;
       const parentStart = astParent?.position?.start?.offset ?? body.length;
-      appendEmptyParagraph(pmChildren[0], parentStart, parentEnd);
+      for (const child of pmChildren) appendEmptyParagraph(child, parentStart, parentEnd);
       return childBlocks;
     }
 
@@ -694,6 +688,12 @@ export function mapRawOffsetToRichSelection(
     if (alignment.unverifiedRanges.some(range => rawOffset >= range.rawStart && rawOffset <= range.rawEnd)) {
       const previous = previousAlignedBlock(alignment, 'rawEnd', rawOffset);
       return previous ? selectBlockEnd(richDoc, previous) : Selection.atStart(richDoc);
+    }
+    // A blank line right after an empty paragraph, in the same containers, shows as that paragraph.
+    const above = previousAlignedBlock(alignment, 'rawEnd', rawOffset);
+    if (above?.isTextblock && !above.contentSize && alignment.containers.every(container =>
+      rawOffset <= container.rawEnd || !container.childBlockIndices.includes(alignment.blocks.indexOf(above)))) {
+      return TextSelection.create(richDoc, above.richPos + 1);
     }
     // Check if inside a container blank line before picking next or last block.
     for (let c = alignment.containers.length - 1; c >= 0; c--) {

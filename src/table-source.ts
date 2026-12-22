@@ -1,3 +1,4 @@
+import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
 
 interface SourceNode {
@@ -28,12 +29,11 @@ function tablesOf(root: SourceNode): TableSource[] {
 }
 
 /** Include the first row's container prefix and the original final line ending. */
-function tableRange(node: SourceNode, source: string): { from: number; to: number } | null {
+function tableRange(node: SourceNode, source: string, tree: SourceNode): { from: number; to: number } | null {
   const start = node.position?.start.offset, end = node.position?.end.offset;
   if (start == null || end == null) return null;
   const from = Math.max(source.lastIndexOf('\n', start - 1), source.lastIndexOf('\r', start - 1)) + 1;
-  const tail = /^[ \t\r\n]*/.exec(source.slice(end))![0];
-  return { from, to: end + tail.length };
+  return { from, to: separatorEnd(source, end, tree) };
 }
 
 function semantic(node: unknown): unknown {
@@ -59,8 +59,8 @@ function contentRange(cell: SourceNode, source: string): { from: number; to: num
   return { from, to: from };
 }
 
-function patchTable(original: string, before: SourceNode, serialized: string, after: SourceNode): string | null {
-  const range = tableRange(before, original);
+function patchTable(original: string, before: SourceNode, serialized: string, after: SourceNode, originalTree: SourceNode): string | null {
+  const range = tableRange(before, original, originalTree);
   if (!range || !before.children || !after.children ||
       before.children.length !== after.children.length || JSON.stringify(before.align) !== JSON.stringify(after.align)) return null;
   const changes: { from: number; to: number; text: string }[] = [];
@@ -93,8 +93,8 @@ export function preserveTableSource(original: string, serialized: string): strin
     const { node: right, context: newContext } = newTables[index];
     if (oldContext !== newContext) continue;
     if (!hasInlineSource(left) && !hasInlineSource(right)) continue;
-    const text = patchTable(original, left, serialized, right);
-    const range = tableRange(right, serialized);
+    const text = patchTable(original, left, serialized, right, before);
+    const range = tableRange(right, serialized, after);
     if (text == null || !range) continue;
     changes.push({ ...range, text });
   }

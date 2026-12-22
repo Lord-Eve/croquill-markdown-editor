@@ -5,6 +5,8 @@ import { tableCellSchema, tableHeaderSchema } from '@milkdown/kit/preset/gfm';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView } from '@milkdown/kit/prose/view';
 import { isBareHtmlBreak } from './fidelity';
+import { EMPTY_PARAGRAPH_MARK } from './empty-paragraphs';
+import { marksEmptyParagraphs } from './empty-paragraph-writer';
 
 interface BreakTreeNode {
   type: string;
@@ -94,6 +96,14 @@ export function configureHtmlBreaks(ctx: Ctx): void {
       toMarkdown: {
         ...schema.toMarkdown,
         runner: (state, node) => {
+          // An empty paragraph is a blank line. In list items, footnotes and table cells, where a
+          // blank line does not come back as a paragraph, the stock writer puts `<br />`.
+          if (!node.content.size && ['root', 'blockquote', 'croquillAlert'].includes(String(state.top()?.type))) {
+            state.openNode('paragraph');
+            if (marksEmptyParagraphs()) state.addNode('html', undefined, EMPTY_PARAGRAPH_MARK);
+            state.closeNode();
+            return;
+          }
           let content = node.content;
           let trailing = true;
           // A line containing only leading break tags can open a CommonMark HTML block.
