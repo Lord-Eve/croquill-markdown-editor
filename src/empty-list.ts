@@ -24,17 +24,22 @@ interface ListNode {
 const startsEmpty = (item: ListNode | undefined) => !item?.children?.length || item.children[0].type === 'croquillItemStart';
 
 /** Blank lines between two blocks of a tight list item that the stock writer gets wrong. There is none
- * after the marker's own line, and one above a list that starts with such a line, because an empty item
- * cannot interrupt a paragraph. A `<br />` on a line of its own goes on as HTML until a blank line, and
- * text right below a table is one more row. */
+ * after the marker's own line, and one above a list that starts with such a line or with another number
+ * than 1, also inside a quote: it cannot interrupt a paragraph. Neither can text or a table, which right
+ * below a list or a quote would be one more line of its last paragraph. A `<br />` on a line of its own goes
+ * on as HTML until a blank line, and whatever is right below a table is one more row. */
 function joinItemBlocks(left: ListNode, right: ListNode, parent: ListNode): number | undefined {
   if (left.type === 'croquillItemStart') return 0;
-  if (left.type === 'table' && right.type === 'paragraph') return 1;
+  const goesOn = parent.type === 'listItem' && ['paragraph', 'table'].includes(right.type);
+  if (left.type === 'table' && (goesOn || right.type === 'paragraph')) return 1;
   if (parent.type === 'listItem' && left.type === 'paragraph' && left.children?.[0]?.type === 'html' && left.children.length === 1 &&
       !(typeof parent.checked === 'boolean' && parent.children![0] === left)) return 1;
-  if (right.type !== 'list' || !startsEmpty(right.children?.[0])) return undefined;
+  let first = right;
+  while (first.type === 'blockquote' && first.children?.length) first = first.children[0];
+  const isList = first.type === 'list' && (startsEmpty(first.children?.[0]) || !!first.ordered && (first.start ?? 1) !== 1);
+  if (!isList && !(goesOn && left.type !== 'paragraph')) return undefined;
   let last = left;
-  while (['blockquote', 'list', 'listItem'].includes(last.type) && last.children?.length) last = last.children.at(-1)!;
+  while (['blockquote', 'list', 'listItem', 'footnoteDefinition'].includes(last.type) && last.children?.length) last = last.children.at(-1)!;
   return last.type === 'paragraph' ? 1 : undefined;
 }
 

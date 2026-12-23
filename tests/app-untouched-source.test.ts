@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Browser, Page } from '@playwright/test';
+import type { Browser } from '@playwright/test';
 import type { ViteDevServer } from 'vite';
 import { createTestServer } from './server';
 import { launchTestBrowser } from './browser';
-import { currentFile, focusApp, openFileApp } from './app-files-fixture';
+import { App, type Place } from './app-editor-fixture';
 
 // Work order 18: an edit never rewrites the blocks it did not touch, whatever it does to its own block.
 // Expected values come from official Typora 1.14.15 (docs/typora-acceptance.md, 2026-12-22).
@@ -18,107 +18,9 @@ describe('untouched source through the real app', () => {
   }, 60000);
   afterAll(async () => { await browser?.close(); await server?.close(); });
 
-  /** A caret position: after or before a text, or in the n-th empty paragraph. */
-  type Place = { after: string } | { before: string } | { empty: number };
-
-  /** The app in a page of its own. */
-  class App {
-    constructor(readonly page: Page) {}
-    async open(source: string) {
-      const { page } = this;
-      await openFileApp(page, baseURL, { files: { [currentFile]: source } });
-      await page.evaluate(() => {
-        const h = (window as any).fileApp, view = () => h.surface.richView();
-        h.select = (pos: number) => {
-          const v = view(), base = Object.getPrototypeOf(v.state.selection.constructor);
-          const TextSelection = base.fromJSON ? base : v.state.selection.constructor;
-          v.dispatch(v.state.tr.setSelection(TextSelection.fromJSON(v.state.doc, { type: 'text', anchor: pos, head: pos })).setMeta('closeHistory$', true));
-          v.focus();
-        };
-        // The blocks as a reader sees them, for a comparison that shares no code with the writer.
-        // Spaces at the edges of a line do not count, and in a cell a `<br />` is a line break.
-        const shown = (node: any, cell = false, unguard = false): any => {
-          const { name } = node.type, { attrs } = node;
-          if (name === 'croquill_raw_block' || name === 'croquill_html_comment') return [name, String(attrs.value).replace(/[ \t\r\n]+$/, '')];
-          if (node.type.spec.code) return [name, attrs.language, node.textContent];
-          if (node.isTextblock) {
-            let text = '';
-            node.forEach((child: any) => {
-              text += child.isText ? child.text.replaceAll('\r\n', '\n') : child.type.name !== 'hardbreak' ? JSON.stringify([child.type.name, child.attrs]) :
-                cell || !child.attrs.croquillHtmlBreak ? '\n' : child.attrs.croquillHtmlBreak;
-            });
-            const lines = text.replaceAll('&#x20;', ' ').split('\n').map(line => line.replace(/^[ \t]+|[ \t]+$/g, ''))
-              .map(line => unguard ? line.replace(/^\\(?=[-#>*+<=`~$|[_])/, '').replace(/^(\d+)\\(?=[.)])/, '$1') : line)
-              .map(line => unguard && name === 'heading' ? line.replace(/\\(?=#+$)/, '') : line);
-            // Where a blank line cannot stand for an empty paragraph, a line with a break does.
-            return [name, attrs.level ?? '', lines.join('\n') === '<br />' ? '' : lines.join('\n')];
-          }
-          const children = node.content.content.map((child: any) => shown(child, cell || /^table/.test(name), unguard));
-          return [name, attrs.order ?? attrs.checked ?? attrs.alertType ?? '', ...children];
-        };
-        h.shown = (markdown?: string) => {
-          if (markdown === undefined) return shown(view().state.doc).slice(2);
-          const body = markdown.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n(?:[ \t]*\r?\n)*/, '');
-          return shown(h.surface.crepe.editor.action((ctx: any) => ctx.get('parser')(body)), false, true).slice(2);
-        };
-      });
-      await focusApp(page, 'rich');
-      await page.waitForFunction(() => Date.now() - (window as any).fileApp.surface.richView().input.lastFocus > 200);
-    }
-    text(): Promise<string> { return this.page.evaluate(() => (window as any).fileApp.surface.getMarkdown()); }
-    /** The text and the caret, once the idle writer has run. */
-    async state(): Promise<{ text: string; pos: number }> {
-      await this.idle();
-      return this.page.evaluate(() => {
-        const { surface } = (window as any).fileApp;
-        return { text: surface.raw, pos: surface.richView().state.selection.$from.pos };
-      });
-    }
-    idle() {
-      return this.page.waitForFunction(() => {
-        const s = (window as any).fileApp.surface;
-        return s.richTimer === undefined && !!s.richSnapshot?.eq(s.richView().state.doc);
-      }, undefined, { timeout: 10000 });
-    }
-    place(where: Place) {
-      return this.page.evaluate(where => {
-        const h = (window as any).fileApp, empty: number[] = [];
-        let pos: number | undefined;
-        h.surface.richView().state.doc.descendants((node: any, at: number) => {
-          if (node.type.name === 'paragraph' && !node.childCount) empty.push(at + 1);
-          if (pos !== undefined || !node.isText || 'empty' in where) return;
-          const needle = 'after' in where ? where.after : where.before, hit = node.text.indexOf(needle);
-          if (hit >= 0) pos = at + hit + ('after' in where ? needle.length : 0);
-        });
-        if ('empty' in where) pos = empty.at(where.empty);
-        if (pos === undefined) throw Error('Missing place: ' + JSON.stringify(where));
-        h.select(pos);
-      }, where);
-    }
-    /** Each key and each typed text is an undo step of its own. */
-    async press(key: string) {
-      await this.page.evaluate(() => {
-        const view = (window as any).fileApp.surface.richView();
-        view.dispatch(view.state.tr.setMeta('closeHistory$', true));
-      });
-      if (/^[^\x00-\x7f]+$/.test(key)) await this.page.keyboard.insertText(key);
-      else await this.page.keyboard.press(key);
-    }
-    async undo() { await this.page.keyboard.press('Control+z'); return this.state(); }
-    /** The published Markdown opens as the document in the editor. */
-    async reopens(markdown: string) {
-      const { editor, file } = await this.page.evaluate(markdown => {
-        const h = (window as any).fileApp, editor = h.shown(), file = h.shown(markdown);
-        // The editor's own last paragraph for the caret is not in the file.
-        if (editor.length === file.length + 1 && editor.at(-1)[0] === 'paragraph' && !editor.at(-1)[2]) editor.pop();
-        return { editor, file };
-      }, markdown);
-      expect(file).toEqual(editor);
-    }
-  }
   async function withApp(run: (app: App) => Promise<void>) {
     const page = await browser.newPage({ viewport: { width: 1200, height: 850 } });
-    try { await run(new App(page)); } finally {
+    try { await run(new App(page, baseURL)); } finally {
       await page.evaluate(() => (window as any).fileApp?.surface.destroy()).catch(() => {});
       await page.close();
     }
@@ -232,6 +134,8 @@ describe('untouched source through the real app', () => {
       // Two lists with the same marker would become one. The new one takes another marker.
       ['甲\n\n\n\n- 乙\n  + 丙\n', { empty: 0 }, ['-', ' '], '甲\n\n*\n\n- 乙\n  + 丙\n', '丁', '甲\n\n* 丁\n\n- 乙\n  + 丙\n'],
       ['甲\n\n\n\n3. 乙\n4. 丙\n', { empty: 0 }, ['1', '.', ' '], '甲\n\n1)\n\n3. 乙\n4. 丙\n', '丁', '甲\n\n1) 丁\n\n3. 乙\n4. 丙\n'],
+      // With both markers of an ordered list taken, the one below changes its marker and nothing else.
+      ['1) 甲\n\n\n\n1.  乙\n    * 丙\n2.  戊\n', { empty: 0 }, ['1', '.', ' '], '1) 甲\n\n1.\n\n1)  乙\n    * 丙\n2)  戊\n', '丁', '1) 甲\n\n1. 丁\n\n1)  乙\n    * 丙\n2)  戊\n'],
       ['> 甲\n>\n>\n>\n> - 乙\n>   + 丙\n', { empty: 0 }, ['-', ' '], '> 甲\n>\n> *\n>\n> - 乙\n>   + 丙\n', '丁', '> 甲\n>\n> * 丁\n>\n> - 乙\n>   + 丙\n'],
       ['* 甲\n\n乙\n\n* 丙\n', { after: '乙' }, ['Backspace', 'Backspace'], '- 甲\n\n* 丙\n', '丁', '- 甲丁\n\n* 丙\n'],
       ['甲\n\n\n\n\n\n- 乙\n', { empty: 0 }, ['-', 'Enter'], '甲\n\n-\n\n<br />\n\n- 乙\n', '丁', '甲\n\n- 丁\n\n<br />\n\n- 乙\n'],
@@ -261,6 +165,26 @@ describe('untouched source through the real app', () => {
     ],
     // Characters in the edited block itself.
     text: [
+      // Another line of the paragraph that could start a block by itself has no backslash, and gets none,
+      // also when it is the edited one. Only another start can need it.
+      ['甲\n3) 乙\n', { after: '乙' }, ['字'], '甲\n3) 乙字\n', '丙', '甲\n3) 乙字丙\n'],
+      ['- 甲\n  3. **乙**\n- 丙\n', { before: '**' }, ['字'], '- 甲\n  3. 字**乙**\n- 丙\n', '丁', '- 甲\n  3. 字丁**乙**\n- 丙\n'],
+      ['甲\n    - 乙\n丙\n', { after: '乙' }, ['字'], '甲\n    - 乙字\n丙\n', '丁', '甲\n    - 乙字丁\n丙\n'],
+      ['*  [X] 甲  \n   3. 乙\n', { after: '乙' }, [' '], '*  [X] 甲  \n   3. 乙 \n', '丁', '*  [X] 甲  \n   3. 乙 丁\n'],
+      ['>甲  \n>3. 乙\n', { after: '乙' }, ['Backspace'], '>甲  \n>3\\. \n', '丁', '>甲  \n>3\\. 丁\n'],
+      ['甲\n2. 乙\n', { after: '2' }, ['Backspace', '1'], '甲\n1\\. 乙\n', '丙', '甲\n1丙. 乙\n'],
+      ['甲\n3. 乙\n', { after: '甲' }, ['字'], '甲字\n3. 乙\n', '丙', '甲字丙\n3. 乙\n'],
+      ['>甲\n> 3) 乙\n>丁\n', { after: '丁' }, ['字'], '>甲\n> 3) 乙\n>丁字\n', '丙', '>甲\n> 3) 乙\n>丁字丙\n'],
+      ['*  甲\n   7. 乙\n*  丁\n', { after: '甲' }, ['字'], '*  甲字\n   7. 乙\n*  丁\n', '丙', '*  甲字丙\n   7. 乙\n*  丁\n'],
+      ['甲\n3. 乙\n==\n', { after: '甲' }, ['字'], '甲字\n3. 乙\n==\n', '丙', '甲字丙\n3. 乙\n==\n'],
+      ['甲\n3. 乙\n', { after: '甲' }, ['Backspace', 'Delete'], '3\\. 乙\n', '丙', '丙3. 乙\n'],
+      ['甲\n**乙**\n3. 丁\n', { after: '甲' }, ['Delete'], '甲**乙**\n3. 丁\n', '丙', '甲丙**乙**\n3. 丁\n'],
+      ['>己\n> 3. 甲\n>乙**丙**\n> 7) 丁\n', { after: '乙' }, ['Shift+Enter'], '>己\n> 3. 甲\n>乙\n>**丙**\n> 7) 丁\n', '戊', '>己\n> 3. 甲\n>乙\n>戊**丙**\n> 7) 丁\n'],
+      ['甲`乙`  \n3. **丁**\n==\n', { after: '甲' }, ['Delete'], '甲乙`  \n3. **丁**\n==\n', '丙', '甲丙乙`  \n3. **丁**\n==\n'],
+      // At the start of a paragraph or a list item the line needs one.
+      ['甲\n3. **乙**\n7) 丁\n', { after: '甲' }, ['Enter'], '甲\n\n3\\. **乙**\n7) 丁\n', '丙', '甲\n\n丙3. **乙**\n7) 丁\n'],
+      ['>  甲\n>3. **乙**\n>7) 丁\n', { after: '甲' }, ['Enter'], '>  甲\n>\n>3\\. **乙**\n>7) 丁\n', '丙', '>  甲\n>\n>丙3. **乙**\n>7) 丁\n'],
+      ['*  甲\n   7. 戊\n*  丁\n   3. 己\n   ~~~\n   庚\n   ~~~\n', { after: '丁' }, ['Enter'], '*  甲\n   7. 戊\n*  丁\n*  3\\. 己\n   ~~~\n   庚\n   ~~~\n', '丙', '*  甲\n   7. 戊\n*  丁\n*  丙3. 己\n   ~~~\n   庚\n   ~~~\n'],
       // A line further down in an item that needs a backslash.
       ['*  甲\n   乙\n*  丁\n', { before: '乙' }, ['#', ' '], '*  甲\n   \\# 乙\n*  丁\n', '丙', '*  甲\n   \\# 丙乙\n*  丁\n'],
       // These edits do not change the syntax tree.
@@ -292,11 +216,18 @@ describe('untouched source through the real app', () => {
       ['* [ ] 甲\n* [X] 乙\n* [ ] 丙\n', { after: '丙' }, ['Tab'], '* [ ] 甲\n* [X] 乙\n  * [ ] 丙\n', '丁', '* [ ] 甲\n* [X] 乙\n  * [ ] 丙丁\n'],
       ['>* 甲\n>* 乙\n>   1) 子\n>\n>丙\n', { after: '乙' }, ['Tab'], '>* 甲\n>   * 乙\n>     1. 子\n>\n>丙\n', '丁', '>* 甲\n>   * 乙丁\n>     1. 子\n>\n>丙\n'],
       ['> [!TIP]\n>1) 甲\n>2) 乙\n>\n>丙  \n>丁\n', { after: '乙' }, ['Tab'], '> [!TIP]\n>1) 甲\n>    1) 乙\n>\n>丙  \n>丁\n', '戊', '> [!TIP]\n>1) 甲\n>    1) 乙戊\n>\n>丙  \n>丁\n'],
+      // A table or a paragraph right below a list would be part of its last item.
+      ['1. 甲\n   - 子\n2. 乙\n\n   | a | b |\n   | - | - |\n   | c | d |\n', { before: '乙' }, ['Backspace', 'Backspace'],
+        '1. 甲\n   - 子\n   - 乙\n\n   | a | b |\n   | - | - |\n   | c | d |\n', '丁', '1. 甲\n   - 子\n   - 丁乙\n\n   | a | b |\n   | - | - |\n   | c | d |\n'],
       ['*  甲\n*  乙\n   + 子\n*  丙\n', { before: '丙' }, ['Tab'], '*  甲\n*  乙\n   + 子\n   + 丙\n', '丁', '*  甲\n*  乙\n   + 子\n   + 丁丙\n'],
       ['* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n', { after: '丙' }, ['Enter'], '* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n* [ ] <br />\n', '丁', '* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n* [ ] 丁\n'],
       // A new paragraph of an item goes in as far as the item does.
       ['*  甲乙\n*  丙\n   1) 子\n', { after: '甲' }, ['Enter', 'Backspace'], '*  甲\n\n   乙\n*  丙\n   1) 子\n', '丁', '*  甲\n\n   丁乙\n*  丙\n   1) 子\n'],
       ['>* [ ] 甲乙\n>* [X] 丙\n', { after: '甲' }, ['Enter', 'Backspace'], '>* [ ] 甲\n>\n>   乙\n>* [X] 丙\n', '丁', '>* [ ] 甲\n>\n>   丁乙\n>* [X] 丙\n'],
+      // The tag of an empty paragraph stands right behind the marker of its quote. A second space would make
+      // it other HTML. In an item it still goes in as far as the item does.
+      ['>  *  甲\n>\n>  *  乙\n', { after: '甲' }, ['Enter', 'Enter'], '>  *  甲\n>\n> <br />\n>\n>  *  乙\n', '丁', '>  *  甲\n>\n>  丁\n>\n>  *  乙\n'],
+      ['>  甲\n>\n>  *  乙\n>  *  丙\n', { after: '乙' }, ['Enter', 'Backspace'], '>  甲\n>\n>  *  乙\n>\n>     <br />\n>  *  丙\n', '丁', '>  甲\n>\n>  *  乙\n>\n>     丁\n>  *  丙\n'],
       // Without its first item an ordered list gets other numbers. Nothing else of it changes.
       ['3) 甲\n4) 乙  \n   反\n5) [X] 丙\n   ~~~js\n   码\n   ~~~\n', { before: '甲' }, ['Shift+Tab'], '甲\n\n3) 乙  \n   反\n4) [X] 丙\n   ~~~js\n   码\n   ~~~\n', '丁',
         '丁甲\n\n3) 乙  \n   反\n4) [X] 丙\n   ~~~js\n   码\n   ~~~\n'],
@@ -677,6 +608,82 @@ describe('untouched source through the real app', () => {
       expect((await app.undo()).text).toBe(now);
     }
   }), 40000);
+
+  // What the document in the editor does not tell comes back with undo, too, also when the file as it was opened
+  // is some steps away: a line without a backslash in front of it, the capital letter in a checkbox, code
+  // without fences.
+  it.concurrent.each([
+    ['甲\n3) 乙\n', { after: '3' }, '字', '甲\n3字) 乙\n'], ['* 甲\n  - 乙\n', { after: '乙' }, '字', '* 甲\n  - 乙字\n'],
+    ['- 甲\n  3) 乙\n- 丙\n', { after: '3)' }, '字', '- 甲\n  3)字 乙\n- 丙\n'], ['* [X] 甲\n* [ ] 乙\n', '甲', '', '* [ ] 甲\n* [ ] 乙\n'],
+    ['甲\n\n    乙\n', { after: '乙' }, 'Enter', '甲\n\n```\n乙\n\n```\n'], ['甲  \n**乙**\n3) 丙\n==\n', { after: '3' }, '字', '甲  \n**乙**\n3字) 丙\n==\n'],
+  ] as [string, Place | string, string, string][])('undoes one step in %j at %j with %j', (original, where, key, expected) => withApp(async app => {
+    const source = between(original), further = source.replace('尾', '尾字');
+    await app.open(source);
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(further);
+    if (typeof where === 'string') await app.tick(where);
+    else { await app.place(where); await app.press(key); }
+    expect((await app.state()).text).toBe(between(expected).replace('尾', '尾字'));
+    expect((await app.undo()).text).toBe(further);
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
+  // The list had a source with `-` when it was like this before. Next to the other list it cannot have it again.
+  it('keeps the rest of a block when the source it had does not fit any more', () => withApp(async app => {
+    const source = between('- 乙  \n  反\n  + 子\n\n丙\n\n- 甲\n'), next = (list: string) => between(list + '  \n  反\n  + 子\n\n- 甲\n');
+    await app.open(source);
+    await app.place({ after: '乙' });
+    await app.press('字');
+    const texts = [source, (await app.state()).text];
+    expect(texts[1]).toBe(source.replace('乙', '乙字'));
+    await app.place({ after: '丙' });
+    for (const _ of '12') { await app.press('Backspace'); texts.push((await app.state()).text); }
+    expect(texts.at(-1)).toBe(next('* 乙字'));
+    await app.place({ after: '乙字' });
+    await app.press('Backspace');
+    expect((await app.state()).text).toBe(next('* 乙'));
+    for (const text of texts.reverse()) expect((await app.undo()).text).toBe(text);
+  }), 30000);
+
+  // Below a list and next to a block of HTML an edit is checked with the whole document.
+  it.concurrent.each(['bullet', 'ordered', 'quote'])('keeps the blank lines at the end when the last paragraph becomes a %s, and after undo', format => withApp(async app => {
+    const source = above + '<div>一</div>\n\n+ 甲\n  - 子\n+ 乙\n\n尾\n\n\n', marker = { bullet: '- ', ordered: '1. ', quote: '> ' }[format]!;
+    await app.open(source);
+    await app.place({ after: '尾' });
+    await app.page.evaluate(format => (window as any).fileApp.surface.format(format), format);
+    expect((await app.state()).text).toBe(source.replace('尾', marker + '尾'));
+    expect((await app.undo()).text).toBe(source);
+    await app.place({ after: '甲' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(source.replace('甲', '甲字'));
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
+  // Below a tag that is not closed, a blank line would not be read as an empty paragraph again.
+  it('brings the blank lines back that a space in an empty paragraph took away', () => withApp(async app => {
+    const source = between('甲 <kbd>K</kbd>\n\n\n\n乙\n'), broken = source.replace('</kbd>', '</kd>');
+    await app.open(source);
+    await app.place({ after: '</k' });
+    await app.press('Delete');
+    expect((await app.state()).text).toBe(broken);
+    await app.place({ empty: 0 });
+    await app.press(' ');
+    expect((await app.state()).text).toBe(broken.replace('\n\n\n\n乙', '\n\n<br />\n\n乙'));
+    expect((await app.undo()).text).toBe(broken);
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
+  // An item that starts with a heading has no checkbox in the file, so the new list does not read back. It
+  // still stays apart from the list below it.
+  it('gives a list that cannot be read back another marker than the one below it', () => withApp(async app => {
+    const original = between('甲\n---\n\n- 乙\n');
+    await app.open(original);
+    await app.place({ after: '甲' });
+    await app.page.evaluate(() => (window as any).fileApp.surface.format('task'));
+    expect((await app.state()).text).toBe(original.replace('甲\n---', '* ## 甲'));
+    expect((await app.undo()).text).toBe(original);
+  }), 30000);
 
   it('writes without a draft when a block in it has lost its source', () => withApp(async app => {
     const original = between('甲 <kbd>K</kbd> 后\n\n丙\n'), edited = original.replace('<kbd>', '<kbxd>');

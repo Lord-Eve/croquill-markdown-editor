@@ -1,6 +1,25 @@
-import type { Node as RichNode } from '@milkdown/kit/prose/model';
+import { Mark, type Node as RichNode } from '@milkdown/kit/prose/model';
 import { isEmptyRichParagraph, lastContentIndex, takesCaretParagraph } from './empty-paragraph-writer';
+import { isBareHtmlBreak } from './fidelity';
 import { escapeCellPipes, guardHeadingEnd, guardLineStart, joinsMarker } from './inline-source';
+
+/** Whether an editor block is of the kind that a node of the syntax tree becomes in the editor. */
+export function matchesType(node: { type: string; ordered?: boolean | null; depth?: number; value?: string }, rich: RichNode): boolean {
+  const type = rich.type.name;
+  switch (node.type) {
+    case 'list': return type === (node.ordered ? 'ordered_list' : 'bullet_list');
+    case 'heading': return type === 'heading' && rich.attrs.level === node.depth;
+    case 'paragraph': return ['paragraph', 'image-block', 'croquill_toc'].includes(type);
+    case 'blockquote': return type === 'blockquote' || type === 'croquill_alert';
+    case 'thematicBreak': return type === 'hr';
+    // A `<br />` line: a break of its own, or an empty paragraph that a blank line cannot keep.
+    case 'html': return type === 'croquill_html_comment' || type === 'paragraph' && isBareHtmlBreak(node.value!);
+    case 'code': return type === 'code_block';
+    case 'math': return type === 'math_block' || type === 'code_block' && rich.attrs.language === 'LaTeX';
+    case 'footnoteDefinition': return type === 'footnote_definition';
+    default: return type === node.type;
+  }
+}
 
 /** What a list item shows in front of its text is only its place in the list around it, and the ID of
  * a heading comes from its text. Undone or moved nodes can still have other values. */
@@ -9,12 +28,16 @@ const derived = (a: RichNode) => a.type.name === 'list_item' ? { label: a.attrs.
 
 /** Splitting a list item inherits spread:true on a newly 1-paragraph item while remark parses spread:false. */
 const LISTS = new Set(['list_item', 'bullet_list', 'ordered_list']);
+/** A pasted text can have other line endings than the file. The writer gives it those of the file. */
+const sameLines = (a: unknown, b: unknown) => a === b ||
+  typeof a === 'string' && typeof b === 'string' && a.replace(/\r\n?/g, '\n') === b.replace(/\r\n?/g, '\n');
 function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   if (a.type !== b.type) return false;
   const { name } = a.type;
   if (name === 'heading') return a.attrs.level === b.attrs.level;
   if (name === 'footnote_definition') return a.attrs.label === b.attrs.label;
-  return LISTS.has(name) ? a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...derived(a) }, b.marks) : a.sameMarkup(b);
+  if (LISTS.has(name)) return a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...derived(a) }, b.marks);
+  return a.sameMarkup(b) || Mark.sameSet(a.marks, b.marks) && Object.keys(a.attrs).every(key => sameLines(a.attrs[key], b.attrs[key]));
 }
 
 /** The same document, apart from the numbers shown in front of list items and the IDs of headings. */
@@ -41,6 +64,8 @@ function writtenBreak(parsed: RichNode, edited: RichNode): boolean {
 
 // Only spaces and tabs (or what the writer puts in their place). Other blank characters are text.
 const MARK = /[\uFDD0-\uFDD4]/, EDGE = '(?:[ \\t\\uFDD0-\\uFDD4]|&#x20;|&#x9;)+', LINE_START = new RegExp('^' + EDGE), LINE_END = new RegExp(EDGE + '$');
+/** Whether a line starts with a marker that a parser sees, whatever marks for spaces come later in the line. */
+export const showsMarker = (line: string) => /^(?:>|(?:[-+*]|#{1,6}|\d{1,9}[.)])[ \t]+[^ \t\uFDD0-\uFDD4])/.test(line);
 
 /** The content of a text block without the spaces at the edges of its lines, which Markdown drops.
  * `full` is the text of the same nodes with them, and `x` for anything that is not plain text. */
@@ -84,7 +109,8 @@ function sameText(parsed: RichNode, edited: RichNode, place: Place): boolean {
     // In the draft the spaces at the edges of a line are marks. They hide from the parser what the line
     // would start in the file, such as `-` with a space behind it, so there it has to be spelled as the
     // writer does it.
-    const hidden = other.isText && (LINE_START.test(right.full[i]) && !LINE_START.test(other.text!) || MARK.test(right.full[i]));
+    const line = right.full[i];
+    const hidden = other.isText && (LINE_START.test(line) && !LINE_START.test(other.text!) || MARK.test(line) && !showsMarker(line));
     if (!hidden && node.eq(other) || writtenBreak(node, other)) return true;
     if (!node.isText || !other.isText || !node.sameMarkup(other)) return false;
     const joins = !i && place !== 'cell' && joinsMarker(other.text!);
@@ -115,15 +141,15 @@ function sameBlock(a: RichNode, b: RichNode, place?: Place): boolean {
   // A protected block holds the blank space after it, which can follow a neighbour's edit.
   if (a.type.name === 'croquill_raw_block' && a.type === b.type && a.attrs.kind === b.attrs.kind) {
     const body = (node: RichNode) => String(node.attrs.value).replace(/[ \t\r\n]+$/, '');
-    return body(a) === body(b);
+    return sameLines(body(a), body(b));
   }
   // The source of a comment has the markers of the quote or list it is in now.
   if (a.type.name === 'croquill_html_comment' && a.type === b.type) {
     const comment = (node: RichNode) => node.attrs.logicalValue || node.attrs.value;
-    return comment(a) === comment(b);
+    return sameLines(comment(a), comment(b));
   }
   if (!sameNodeMarkup(a, b)) return false;
-  if (a.isTextblock) return !a.type.spec.code && sameText(a, b, place);
+  if (a.isTextblock) return a.type.spec.code ? sameLines(a.textContent, b.textContent) : sameText(a, b, place);
   // A heading can start a list item. The empty paragraph in front of one is not in the file.
   const skipped = a.type.name === 'list_item' && b.childCount === a.childCount + 1 && isEmptyRichParagraph(b.firstChild) &&
     a.firstChild?.type.name === 'heading' ? 1 : 0;

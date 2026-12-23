@@ -351,6 +351,24 @@ function dissolveMarks(state: EditorState, from: number, to: number): Transactio
   return tr;
 }
 
+/** Code that is pasted into a paragraph, a heading or a table cell arrives there as text with line endings
+ * in it. They are line breaks of the editor, which the writer spells as the place needs it. */
+function breakLines(tr: Transaction, from: number, to: number): Transaction {
+  const { hardbreak } = tr.doc.type.schema.nodes, found: { at: number; length: number; tagged: boolean }[] = [];
+  tr.doc.nodesBetween(from, to, (node, at, parent) => {
+    if (node.isTextblock && node.type.spec.code) return false;
+    if (!node.isText || !/[\r\n]/.test(node.text!)) return true;
+    const tagged = parent!.type.name !== 'paragraph' || ['table_cell', 'table_header'].includes(tr.doc.resolve(at).node(-1).type.name);
+    for (const { index, 0: { length } } of node.text!.matchAll(/\r\n|\r|\n/g)) found.push({ at: at + index, length, tagged });
+    return false;
+  });
+  // The last one first, so the positions of the others stay valid.
+  for (const { at, length, tagged } of found.reverse()) {
+    tr.replaceWith(at, at + length, hardbreak.create(tagged ? { croquillHtmlBreak: '<br />' } : { isInline: true }));
+  }
+  return tr;
+}
+
 function changedRange(transactions: readonly Transaction[]): { from: number; to: number } | null {
   let from = Infinity, to = -Infinity;
   transactions.forEach((transaction, order) => {
@@ -426,7 +444,11 @@ export function inlineSourcePlugin(resolveImage: (src: string) => Promise<string
     appendTransaction(transactions, _oldState, newState) {
       if (!transactions.some(transaction => transaction.docChanged)) return null;
       const changed = changedRange(transactions);
-      return changed ? dissolveMarks(newState, Math.min(changed.from, newState.doc.content.size), Math.min(changed.to, newState.doc.content.size)) : null;
+      if (!changed) return null;
+      const { size } = newState.doc.content, from = Math.min(changed.from, size), to = Math.min(changed.to, size);
+      const tr = dissolveMarks(newState, from, to) ?? newState.tr;
+      breakLines(tr, tr.mapping.map(from, -1), tr.mapping.map(to, 1));
+      return tr.docChanged ? tr : null;
     },
     props: {
       decorations(state) { return inlineSourceKey.getState(state)?.decorations; },

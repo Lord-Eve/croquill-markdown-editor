@@ -59,7 +59,11 @@ export function withoutCaretParagraph(doc: RichNode, before: RichNode, source: s
     known = written === before.childCount - 1 - lastContentIndex(before);
     if (!known) caretParagraph(before.lastChild!);
   }
-  if (!takesCaretParagraph(doc) || known && takesCaretParagraph(before) && !caretParagraphs.has(doc.lastChild!)) return doc;
+  if (!takesCaretParagraph(doc)) return doc;
+  // One that is in the file stays there as long as nobody touches it, also when the text above it is a list
+  // now. A protected block would take in its blank line.
+  const isSame = doc.lastChild === before.lastChild && doc.child(lastContentIndex(doc)).type.name !== 'croquill_raw_block';
+  if (known && (isSame || takesCaretParagraph(before) && !caretParagraphs.has(doc.lastChild!))) return doc;
   caretParagraph(doc.lastChild!);
   return doc.copy(Fragment.fromArray(doc.content.content.slice(0, -1)));
 }

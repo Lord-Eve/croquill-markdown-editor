@@ -2,6 +2,7 @@ import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import { LEAD, RESERVED, SPACE, SPACE_REFERENCE, STAND_IN, TAB, TAB_REFERENCE, writeSpaces } from './draft-marks';
 import { isEmptyRichParagraph } from './empty-paragraph-writer';
 import { hasEquivalentMarkdownBody } from './fidelity';
+import { markerCharacter, withListMarker } from './untouched-source';
 
 /**
  * The writer works on a draft of the file. The draft always reads back exactly as the editor shows
@@ -146,18 +147,22 @@ export function adoptMarks(doc: RichNode, from: RichNode, adopt: (block: RichNod
 }
 
 const NUMBER = `${STAND_IN}(\\d+)${STAND_IN}`, EOL = '(?:\\r\\n|\\r|\\n)';
-const STAND_INS = new RegExp(`(?:# |> |(?:[-*+]|\\d{1,9}[.)])[ \\t]+)?${NUMBER}|\\| *${NUMBER} *\\|${EOL}\\| *-+ *\\|(?:${EOL}\\| *\\|)?`, 'g');
+const STAND_INS = new RegExp(`(?:# |> |([-*+]|\\d{1,9}[.)])[ \\t]+)?${NUMBER}|\\| *${NUMBER} *\\|${EOL}\\| *-+ *\\|(?:${EOL}\\| *\\|)?`, 'g');
 
 /** The Markdown of a stand-in. It is a heading, a quote, a list or a table for one of those, and a
  * paragraph for anything else: a block right above or below it, without a blank line, is then read as it
- * is next to the block itself. */
+ * is next to the block itself. A list starts its text in the same column, which decides whether an indented
+ * block below belongs to it. A protected ordered list gets a bullet: there are three of them, so one is left
+ * when there is another list on both sides. */
 function standInText(block: RichNode, source: string, id: string): string {
-  const { name } = block.type, number = STAND_IN + id + STAND_IN;
+  const { name } = block.type, number = STAND_IN + id + STAND_IN, isProtected = name === 'croquill_raw_block';
   if (name === 'heading') return '# ' + number;
   if (name === 'blockquote' || name === 'croquill_alert') return '> ' + number;
   if (name === 'table') return `|${number}|${/\r\n|\r|\n/.exec(source)?.[0] ?? '\n'}|-|`;
-  const marker = /^(?:bullet|ordered)_list$/.test(name) ? /^(?:[-*+]|\d{1,9}[.)])/.exec(source) : null;
-  return marker ? marker[0] + ' ' + number : number;
+  const item = isProtected || /^(?:bullet|ordered)_list$/.test(name) ? /^([-*+]|\d{1,9}[.)])([ \t]+|(?=[\r\n])|$)/.exec(source) : null;
+  if (!item) return number;
+  const [, marker, spaces] = item, width = marker.length + Math.min(4, Math.max(1, spaces.length));
+  return (isProtected && /\d/.test(marker) ? '-'.padEnd(Math.min(5, width)) : marker.padEnd(width)) + number;
 }
 
 /** The blocks that take the place of others in the draft's document, by editor node: the stand-ins for
@@ -167,11 +172,16 @@ function standInText(block: RichNode, source: string, id: string): string {
 export class StandIns {
   private readonly blocks = new WeakMap<RichNode, { node: RichNode; stands?: { id: string; source: string; text: string } }>();
   private readonly sources = new Map<string, string>();
+  /** The numbers of lists that can get another marker. */
+  private readonly lists = new Set<string>();
   private count = 0;
 
   constructor(private readonly parse: (markdown: string) => RichNode) {}
 
   has(block: RichNode): boolean { return !!this.blocks.get(block)?.stands; }
+
+  /** The stand-in for a block, as it was made. */
+  textOf(block: RichNode): string | undefined { return this.blocks.get(block)?.stands?.text; }
 
   /** A block that an undone step brought back takes the place of the one it is equal to. */
   adopt(block: RichNode, same: RichNode): void {
@@ -187,6 +197,7 @@ export class StandIns {
     const id = String(++this.count), text = standInText(block, source, id);
     this.blocks.set(block, { node: this.parse(text).firstChild!, stands: { id, source, text } });
     this.sources.set(id, source);
+    if (/^(?:bullet|ordered)_list$/.test(block.type.name)) this.lists.add(id);
     return text;
   }
 
@@ -228,11 +239,13 @@ export class StandIns {
     return content === doc.content ? doc : doc.copy(content);
   }
 
-  /** The draft with the Markdown of the blocks themselves, or of those in `only`. */
+  /** The draft with the Markdown of the blocks themselves, or of those in `only`. A list has the marker
+   * that its stand-in got in the draft, next to other lists. */
   expand(draft: string, only?: Set<string>): string {
-    return !draft.includes(STAND_IN) ? draft : draft.replace(STAND_INS, (text: string, own?: string, inTable?: string) => {
-      const id = own ?? inTable!;
-      return only && !only.has(id) ? text : this.sources.get(id) ?? text;
+    return !draft.includes(STAND_IN) ? draft : draft.replace(STAND_INS, (text: string, item?: string, own?: string, inTable?: string) => {
+      const id = own ?? inTable!, source = this.sources.get(id), marker = item && this.lists.has(id) ? markerCharacter(item) : null;
+      if (source === undefined || only && !only.has(id)) return text;
+      return marker && markerCharacter(source) !== marker ? withListMarker(source, marker) : source;
     });
   }
 
@@ -253,7 +266,7 @@ export class StandIns {
   /** Forget the sources that none of the kept drafts uses. */
   prune(drafts: string[]): void {
     if (this.sources.size < 100) return;
-    const used = new Set(drafts.flatMap(draft => [...draft.matchAll(STAND_INS)].map(match => match[1] ?? match[2])));
+    const used = new Set(drafts.flatMap(draft => [...draft.matchAll(STAND_INS)].map(match => match[2] ?? match[3])));
     for (const id of this.sources.keys()) if (!used.has(id)) this.sources.delete(id);
   }
 }

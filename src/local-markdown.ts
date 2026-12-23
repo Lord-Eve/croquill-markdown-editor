@@ -2,15 +2,18 @@ import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import type { RootContent } from 'mdast';
 import { unmarkSpaces } from './draft-marks';
 import type { StandIns } from './draft-source';
-import { isBareHtmlBreak, parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter, markdownNodeSignature } from './fidelity';
+import { parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter, markdownNodeSignature } from './fidelity';
 import { caretParagraph, isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { hasPlainExtension } from './rendered-source';
-import { isUntouched } from './rich-match';
+import { isUntouched, matchesType } from './rich-match';
+import { haveSameLetters } from './same-source';
 import { matchesRichDocument, needsLastEnding, tailAfter, type PreserveOptions } from './untouched-source';
 
 interface BlockRange { from: number; to: number; blocked: boolean; origin: string | null }
 /** `caret`: the last range is the editor's own paragraph at the end, which is not in the source. */
 export interface BlockIndex { ranges: BlockRange[]; metadata: boolean; definitions: boolean; plainExtension: boolean; caret: boolean }
+
+export interface BlockPlaces { ranges: { from: number; to: number }[]; caret: boolean }
 
 /** localMarkdown moves ranges in place, so a kept index needs its own ranges. */
 export const copyIndex = (index: BlockIndex): BlockIndex => ({ ...index, ranges: index.ranges.map(range => ({ ...range })) });
@@ -28,6 +31,18 @@ export function changedBlocks(before: RichNode, after: RichNode): ChangedBlocks 
   return lastChange = { before, after, first, oldEnd, newEnd };
 }
 
+/** The old block that a changed block `i` was, or was a part of: one that shares some content with it, or
+ * else the one with the same place among those of its kind. */
+export function oldBlock(before: RichNode, after: RichNode, i: number): number | undefined {
+  const { first, oldEnd } = changedBlocks(before, after), block = after.child(i), same: number[] = [];
+  const parts = (node: RichNode) => node.content.content.flatMap(child => [child, ...child.content.content]);
+  for (let at = first; at < oldEnd; at++) if (before.child(at).type === block.type) same.push(at);
+  const own = new Set(parts(block));
+  let rank = 0;
+  for (let k = first; k < i; k++) if (after.child(k).type === block.type) rank++;
+  return same.find(at => parts(before.child(at)).some(part => own.has(part))) ?? same[Math.min(rank, same.length - 1)];
+}
+
 /** Whether an edit did more than change the text of blocks: it added, removed or converted one, or
  * filled or emptied a paragraph. */
 export function blocksChanged(before: RichNode, after: RichNode): boolean {
@@ -42,26 +57,10 @@ function hasDefinitions(node: { type: string; children?: readonly RootContent[] 
   return node.type === 'definition' || node.type === 'footnoteDefinition' || !!node.children?.some(hasDefinitions);
 }
 
-function matchesType(node: RootContent, rich: RichNode): boolean {
-  const type = rich.type.name;
-  switch (node.type) {
-    case 'list': return type === (node.ordered ? 'ordered_list' : 'bullet_list');
-    case 'heading': return type === 'heading' && rich.attrs.level === node.depth;
-    case 'paragraph': return ['paragraph', 'image-block', 'croquill_toc'].includes(type);
-    case 'blockquote': return type === 'blockquote' || type === 'croquill_alert';
-    case 'thematicBreak': return type === 'hr';
-    // A `<br />` line: a break of its own, or an empty paragraph that a blank line cannot keep.
-    case 'html': return type === 'croquill_html_comment' || type === 'paragraph' && isBareHtmlBreak(node.value);
-    case 'code': return type === 'code_block';
-    case 'math': return type === 'math_block' || type === 'code_block' && rich.attrs.language === 'LaTeX';
-    case 'footnoteDefinition': return type === 'footnote_definition';
-    default: return type === node.type;
-  }
-}
-
 /** Offsets are UTF-16 source offsets, so slicing never transcodes BOM, CRLF or Unicode. `raw` is the
- * writer's draft and `doc` the document that belongs to it (src/draft-source.ts). */
-export function indexMarkdown(raw: string, doc: RichNode): BlockIndex | null {
+ * writer's draft and `doc` the document that belongs to it (src/draft-source.ts). `withBroken`: there is no
+ * draft, and a block of text can be one that a parser protects, e.g. for half a tag in it. */
+export function indexMarkdown(raw: string, doc: RichNode, withBroken = false): BlockIndex | null {
   const { prefix, body } = splitFrontmatter(raw), nodes = parseMarkdownAst(body).children;
   const protectedBlocks = preservedMarkdownBlocks(body);
   const ranges: BlockRange[] = [];
@@ -74,10 +73,10 @@ export function indexMarkdown(raw: string, doc: RichNode): BlockIndex | null {
     const protectedBlock = protectedBlocks[p];
     const opaque = protectedBlock?.from === start;
     if (opaque) {
-      if (rich.type.name !== 'croquill_raw_block') return null;
       while (i + 1 < nodes.length && nodes[i + 1].position!.start.offset! < protectedBlock.to) i++;
       end = nodes[i].position!.end.offset!;
       p++;
+      if (rich.type.name !== 'croquill_raw_block' && !(withBroken && haveSameLetters(rich.textContent, body.slice(start, end)))) return null;
     } else if (!matchesType(node, rich)) return null;
     const blocked = opaque || node.type === 'html' || hasDefinitions(node) || rich.type.name === 'croquill_toc';
     ranges.push({ from: prefix.length + start, to: prefix.length + end, origin: body.slice(start, end), blocked });
@@ -91,12 +90,24 @@ export function indexMarkdown(raw: string, doc: RichNode): BlockIndex | null {
   return { ranges, metadata: !!prefix.replace('\uFEFF', ''), definitions: nodes.some(hasDefinitions), plainExtension: hasPlainExtension(raw), caret };
 }
 
+/** The index of a draft that a parser does not divide into the blocks of the editor. It is known from
+ * writing them where they are: `places`, of which the last one can be the editor's own paragraph. */
+export function indexBlocks(raw: string, doc: RichNode, { ranges, caret }: BlockPlaces): BlockIndex {
+  const { prefix, body } = splitFrontmatter(raw);
+  return {
+    ranges: ranges.map((range, i) => ({ ...range, origin: null, blocked: !supported.has(doc.child(i).type.name) })), caret,
+    metadata: !!prefix.replace('\uFEFF', ''), definitions: parseMarkdownAst(body).children.some(hasDefinitions), plainExtension: hasPlainExtension(raw),
+  };
+}
+
 export interface BlockWriter {
   /** Markdown of the changed blocks that keeps the spelling of `old`, their present source. */
   serialize(before: RichNode, after: RichNode, old: string, origin: string, plainExtension: boolean): string;
   parse(source: string): RichNode;
   /** Whether a block comes back from its own fresh Markdown. */
   readsBack(block: RichNode): boolean;
+  /** `text` for a block that cannot be read back, or a fresh one if `text` has not all of its letters. */
+  whole(text: string, block: RichNode): string;
   standIns: StandIns;
 }
 const supported = new Set(['paragraph', 'heading', 'table', 'bullet_list', 'ordered_list', 'blockquote', 'croquill_alert', 'code_block', 'math_block']);
@@ -112,9 +123,12 @@ const trailingSpace = (text: string) => /[ \t\r\n]*$/.exec(text)![0];
  * part of the same HTML to a parser, so a stand-in takes its place in the draft. */
 function editedProtectedBlock(index: BlockIndex, draft: string, after: RichNode, block: { old: RichNode; at: number }, writer: BlockWriter): string | null {
   const { ranges } = index, { at } = block, range = ranges[at], next = ranges[at + 1], edited = after.child(at), { standIns } = writer;
-  const value = String(edited.attrs.value), body = value.slice(0, value.length - trailingSpace(value).length);
-  if (!body) return null;
+  const bodyOf = (value: string) => value.slice(0, value.length - trailingSpace(value).length);
   const until = next ? next.from : draft.length, present = standIns.expand(draft.slice(range.from, range.to)) + draft.slice(range.to, until);
+  // A pasted block can have other line endings than the file, where it got those of the file.
+  const isConverted = !present.startsWith(bodyOf(String(block.old.attrs.value))), eol = /\r\n|\r|\n/.exec(draft)?.[0];
+  const value = isConverted && eol ? String(edited.attrs.value).replace(/\r\n|\r|\n/g, eol) : String(edited.attrs.value), body = bodyOf(value);
+  if (!body) return null;
   // The lines after the block belong to its value. They stay as they are now unless the edit changed them.
   const tail = trailingSpace(trailingSpace(value) === trailingSpace(String(block.old.attrs.value)) ? present : value);
   const left = Math.max(0, at - 1), right = Math.min(after.childCount, at + 2);
@@ -199,7 +213,7 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
       if (!standIns.has(block) && writer.readsBack(block)) continue;
       const from = whole ? 0 : parsed[i].position!.start.offset!;
       const to = whole ? written.length - trailingSpace(written).length : parsed[i].position!.end.offset!;
-      result += written.slice(done, from) + standIns.add(block, written.slice(from, to));
+      result += written.slice(done, from) + standIns.add(block, writer.whole(written.slice(from, to), block));
       done = to;
     }
     written = result + written.slice(done);

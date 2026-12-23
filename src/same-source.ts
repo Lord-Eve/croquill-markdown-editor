@@ -1,3 +1,4 @@
+import { EMPTY_PARAGRAPH_MARK } from './empty-paragraphs';
 import { guardLineStart, headingContentRange } from './inline-source';
 
 interface SourceNode {
@@ -38,3 +39,17 @@ export function sameSource(a: SourceNode, b: SourceNode, oldBody: string, nextBo
   const left = textOf(a, oldBody), right = textOf(b, nextBody);
   return left.length === right.length && left.every((line, i) => line === right[i] || guardLineStart(line, line, !i) === right[i]);
 }
+
+/** New text with the line ending of the file. A file can have more than one kind: a pasted one that is among
+ * them stays as it is. */
+export const withLineEnding = (text: string, eol: string, file: string) => text.replace(/\r\n|\r|\n/g, own =>
+  own !== '\n' && (own === '\r' ? /\r(?!\n)/ : /\r\n/).test(file) ? own : eol);
+
+/** The letters of a text in the order in which they are there, without those of tags for line breaks and of
+ * character references. The digits of list items, and whether a checkbox has a capital letter in it, are up
+ * to the spelling. */
+const lettersOf = (text: string) =>
+  (text.replaceAll(EMPTY_PARAGRAPH_MARK, '').replace(/<br ?\/?>|&#x[\da-f]+;/gi, '').match(/\p{L}+/gu) ?? []).join('').toLowerCase();
+
+/** Whether two ways to write a document have the same text, whatever a parser makes of them. */
+export const haveSameLetters = (a: string, b: string) => lettersOf(a) === lettersOf(b);
