@@ -44,7 +44,10 @@ const writeAlert: Handle = (node, _parent, state, info) => {
   const tracker = state.createTracker(info);
   tracker.move(`> [!${type}]\n> `);
   tracker.shift(2);
-  const body = state.containerFlow(node as Parameters<typeof state.containerFlow>[0], tracker.current());
+  let body = state.containerFlow(node as Parameters<typeof state.containerFlow>[0], tracker.current());
+  // The marker's line is a paragraph. A list that starts with an empty item, or with another number
+  // than 1, would go on in it.
+  if (/^(?:[-+*][ \t\uFDD6]*(?:\n|$)|(?!1[.)])\d+[.)]|1[.)][ \t\uFDD6]*(?:\n|$))/.test(body)) body = '\n' + body;
   const result = `> [!${type}]` + (body ? '\n' + state.indentLines(body, (line, _index, blank) => '>' + (blank ? '' : ' ') + line) : '');
   exit();
   return result;

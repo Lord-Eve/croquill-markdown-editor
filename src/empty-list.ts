@@ -12,16 +12,22 @@ interface ListNode {
   type: string;
   ordered?: boolean;
   start?: number | null;
+  checked?: boolean | null;
   children?: ListNode[];
   position?: { start: { offset?: number }; end: { offset?: number } };
 }
 
 const startsEmpty = (item: ListNode | undefined) => !item?.children?.length || item.children[0].type === 'croquillItemStart';
 
-/** Lines between two blocks around an empty paragraph at the start of a list item: none after it, and
- * one above a list that starts with it, because an empty item cannot interrupt a paragraph. */
-function joinItemStart(left: ListNode, right: ListNode): number | undefined {
+/** Blank lines between two blocks of a tight list item that the stock writer gets wrong. There is none
+ * after the marker's own line, and one above a list that starts with such a line, because an empty item
+ * cannot interrupt a paragraph. A `<br />` on a line of its own goes on as HTML until a blank line, and
+ * text right below a table is one more row. */
+function joinItemBlocks(left: ListNode, right: ListNode, parent: ListNode): number | undefined {
   if (left.type === 'croquillItemStart') return 0;
+  if (left.type === 'table' && right.type === 'paragraph') return 1;
+  if (parent.type === 'listItem' && left.type === 'paragraph' && left.children?.[0]?.type === 'html' && left.children.length === 1 &&
+      !(typeof parent.checked === 'boolean' && parent.children![0] === left)) return 1;
   if (right.type !== 'list' || !startsEmpty(right.children?.[0])) return undefined;
   let last = left;
   while (['blockquote', 'list', 'listItem'].includes(last.type) && last.children?.length) last = last.children.at(-1)!;
@@ -35,7 +41,7 @@ export function configureEmptyListItems(ctx: Ctx): void {
   ctx.update(remarkStringifyOptionsCtx, options => ({
     ...options,
     handlers: { ...options.handlers, croquillItemStart: () => marksEmptyParagraphs() ? ITEM_START : '' },
-    join: [...(options.join || []), (left, right) => joinItemStart(left as ListNode, right as ListNode)],
+    join: [...(options.join || []), (left, right, parent) => joinItemBlocks(left as ListNode, right as ListNode, parent as ListNode)],
   }));
   ctx.update(extendListItemSchemaForTask.key, previous => innerCtx => {
     const schema = previous(innerCtx);

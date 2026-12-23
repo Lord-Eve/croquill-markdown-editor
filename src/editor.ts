@@ -34,10 +34,10 @@ import { configureHtmlBreaks, handleHtmlBreakKey } from './html-break';
 import { handleShiftEnterSplit, splitAtLineBreak } from './line-break-split';
 import { parseMarkdownAst, retainMarkdown, sharedRichParser } from './markdown-ast';
 import { deferredLayout } from './deferred-layout';
-import { blocksChanged, copyIndex, indexMarkdown, localMarkdown, type BlockIndex, type BlockWriter } from './local-markdown';
+import { blocksChanged, changedBlocks, copyIndex, fragment, indexMarkdown, localMarkdown, type BlockIndex, type BlockWriter } from './local-markdown';
 import { matchesRichDocument, preserveUntouchedSource, type PreserveOptions } from './untouched-source';
 import { caretParagraph, isEmptyRichParagraph, lastContentIndex, settleEmptyParagraphs, settleWritten, withEmptyParagraphMarks, withoutCaretParagraph } from './empty-paragraph-writer';
-import { RESERVED } from './draft-marks';
+import { RESERVED, unmarkSpaces } from './draft-marks';
 import { adoptMarks, markEdgeSpaces, publishDraft, StandIns } from './draft-source';
 import { sameDocument } from './rich-match';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
@@ -809,7 +809,7 @@ export class MarkdownSurface {
       const { $from } = view.state.selection;
       const i = $from.index(0), ranges = this.blockIndex?.ranges, draft = this.draft;
       if ($from.depth === 1 && ranges?.[i]) {
-        const { from, to } = ranges[i], text = publishDraft(draft.slice(from, to), this.standIns, () => [{ from: 0, to: to - from }]);
+        const { from, to } = ranges[i], text = unmarkSpaces(this.standIns.expand(draft.slice(from, to)));
         // The source of an empty paragraph can be a `<br />` line. That is its spelling, not text.
         return { text: isEmptyRichParagraph(paragraph) ? '' : text, tail: draft.slice(to, ranges[i + 1]?.from).match(/^[\r\n \t]*/)![0] };
       }
@@ -1059,33 +1059,47 @@ export class MarkdownSurface {
       const parsed = read.get(candidate);
       return !!parsed && matchesRichDocument(parsed, target);
     };
-    const write = () => {
-      const serialized = this.serializeRichDocument(target, input, this.richOriginText);
-      // A brand-new untitled document has no opening bytes and uses the writer's default ending.
-      if (!before || !this.raw && !this.richOriginText && this.options.isUntitled?.()) {
-        return { serialized, result: settleEmptyParagraphs(serialized, serialized, this.richDefaultNewline, accepts) };
-      }
+    const write = () => this.serializeRichDocument(target, input, this.richOriginText);
+    let serialized = write();
+    // A brand-new untitled document has no opening bytes and uses the writer's default ending.
+    const keeps = before && !!(this.raw || this.richOriginText || !this.options.isUntitled?.());
+    const attempt = (scope?: PreserveOptions['scope']) => {
+      if (!keeps) return settleEmptyParagraphs(serialized, serialized, this.richDefaultNewline, accepts);
       const old = this.standIns.apply(before), inline = preserveInlineEdit(this.draft, old, target, serialized);
-      return { serialized, result: inline !== serialized && accepts(inline) ? inline :
-        preserveUntouchedSource(this.draft, serialized, old, target, accepts, options) };
+      return !scope && inline !== serialized && accepts(inline) ? inline :
+        preserveUntouchedSource(this.draft, serialized, old, target, accepts, { ...options, scope });
     };
-    let { serialized, result } = write();
-    if (result === null && before && this.addStandIns(before, after, writer)) {
+    let result = attempt();
+    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && this.standIns.tagItemsBelowCode(after)]) {
+      if (result !== null || !adapt()) continue;
       target = this.standIns.apply(after);
-      ({ serialized, result } = write());
+      serialized = write();
+      result = attempt();
     }
-    return result ?? settleWritten(serialized, this.richDefaultNewline, accepts);
+    return result ?? (keeps ? attempt('neighbours') : null) ?? this.serializeAnew(serialized, accepts, () => keeps ? attempt('unchecked') : null);
+  }
+
+  /** The last resort: a freshly written document, if that at least reads back as the editor shows it.
+   * If not even that does, the untouched blocks keep their source. */
+  private serializeAnew(serialized: string, accepts: (markdown: string) => boolean, unchecked: () => string | null): string {
+    const eol = this.richDefaultNewline;
+    return settleEmptyParagraphs(serialized, serialized, eol, accepts) ?? unchecked() ?? settleWritten(serialized, eol, () => true);
   }
 
   /** Give the new blocks that cannot be read back a stand-in. Whether there are any. */
-  private addStandIns(before: RichNode, after: RichNode, writer: BlockWriter): boolean {
+  private addStandIns(before: RichNode | undefined, after: RichNode, writer: BlockWriter): boolean {
     if (this.plainDraft) return false;
-    const known = new Set(before.content.content);
+    const known = new Set(before?.content.content), eol = this.richDefaultNewline;
+    const { first = 0, oldEnd = 0, newEnd = 0 } = before ? changedBlocks(before, after) : {};
     let added = false;
-    after.forEach(block => {
+    after.forEach((block, _offset, i) => {
       if (known.has(block) || this.standIns.has(block) || writer.readsBack(block)) return;
-      const written = this.writeRichBody(after.copy(Fragment.from(block))).replace(/[ \t\r\n]+$/, '');
-      this.standIns.add(block, written.replace(/\r\n|\r|\n/g, this.richDefaultNewline));
+      const range = oldEnd === newEnd && i >= first && i < newEnd ? this.blockIndex?.ranges[i] : undefined;
+      const written = before && range && before.child(i).type === block.type
+        // The block that was in its place still has the spelling of the parts that did not change.
+        ? writer.serialize(fragment(before, i, i + 1), fragment(after, i, i + 1), this.standIns.expand(this.draft.slice(range.from, range.to)), range.origin ?? '', true)
+        : this.writeRichBody(fragment(after, i, i + 1)).replace(/\r\n|\r|\n/g, eol);
+      this.standIns.add(block, written.replace(/[ \t\r\n]+$/, ''));
       added = true;
     });
     return added;
@@ -1102,7 +1116,7 @@ export class MarkdownSurface {
   }
 
   private serializeRichDocument(document: RichNode, input: string, origin: string,
-    written = this.writeWholeBody(document, this.richSnapshot ?? document, this.raw)): string {
+    written = this.writeWholeBody(document, this.richSnapshot ? this.draftedDocument(this.richSnapshot) : document, this.draft)): string {
     // The previous save also covers removal of the last newly inserted <br>.
     const { body: previousBody, prefix } = splitFrontmatter(input);
     const serialized = preserveRenderedSource(previousBody, preserveTableSource(previousBody, written));

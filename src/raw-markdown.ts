@@ -602,7 +602,8 @@ export const rawMarkdownBlock = $node(RAW_BLOCK_NODE_NAME, () => ({
   },
   toMarkdown: {
     match: node => node.type.name === RAW_BLOCK_NODE_NAME,
-    // The HTML writer emits value verbatim; this is source, never live DOM HTML.
-    runner: (state, node) => { state.addNode('html', undefined, String(node.attrs.value), { data: { croquillRaw: true } }); },
+    // The HTML writer emits value verbatim; this is source, never live DOM HTML. The indentation of
+    // the next block, at its end, is not for whatever comes next now.
+    runner: (state, node) => { state.addNode('html', undefined, String(node.attrs.value).replace(/([\r\n])[ \t]+$/, '$1'), { data: { croquillRaw: true } }); },
   },
 }));

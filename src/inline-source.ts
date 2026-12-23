@@ -398,6 +398,9 @@ function guardText(value: string, line: string, firstLine: boolean): string {
   return value;
 }
 
+/** A `#` after a space at the end of an ATX heading would close it and not be text. */
+export const guardHeadingEnd = (value: string) => value.replace(/(^|[ \t\uFDD0-\uFDD4])(#+[ \t\uFDD0-\uFDD4]*)$/, '$1\\$2');
+
 /** A GFM cell ends at the first unescaped pipe. */
 export function escapeCellPipes(value: string): string {
   let result = '', escaped = false;

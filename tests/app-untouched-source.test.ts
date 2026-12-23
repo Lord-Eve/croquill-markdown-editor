@@ -285,10 +285,15 @@ describe('untouched source through the real app', () => {
       await page.evaluate(pos => (window as any).fileApp.select(pos), pos);
       if (key === '字') await page.keyboard.insertText(key);
       else await page.keyboard.press(key);
-      const { text, undone, back } = await page.evaluate(() => {
+      const { text, undone, back } = await page.evaluate(async () => {
         const h = (window as any).fileApp, { surface } = h, text = surface.getMarkdown();
+        // A new list item puts the caret where it was once more, in its first frame.
+        const frame = () => new Promise(done => requestAnimationFrame(done));
+        await frame();
         for (let step = 0; step < 4 && !h.isOpened(); step++) surface.format('undo');
-        return { text, undone: surface.getMarkdown(), back: h.isOpened() };
+        const undone = surface.getMarkdown();
+        await frame();
+        return { text, undone, back: h.isOpened() };
       });
       const kept = text.startsWith('* 首\n* 次\n\n') && text.endsWith('\n\n+ 尾\n') && text.includes(TABLE);
       if (!kept || undone !== source) failures.push(`${key} at ${pos}: ${JSON.stringify(kept ? undone : text)}`);

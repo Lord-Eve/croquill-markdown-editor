@@ -19,7 +19,7 @@ let lastChange: ChangedBlocks | undefined;
 
 /** The top-level blocks that differ: `first` up to `oldEnd` before the edit, up to `newEnd` after it.
  * One publish asks for them twice, so the last answer is kept. */
-function changedBlocks(before: RichNode, after: RichNode): ChangedBlocks {
+export function changedBlocks(before: RichNode, after: RichNode): ChangedBlocks {
   if (lastChange?.before === before && lastChange.after === after) return lastChange;
   let first = 0, oldEnd = before.childCount, newEnd = after.childCount;
   while (first < oldEnd && first < newEnd && before.child(first) === after.child(first)) first++;
@@ -100,7 +100,7 @@ export interface BlockWriter {
 }
 const supported = new Set(['paragraph', 'heading', 'table', 'bullet_list', 'ordered_list', 'blockquote', 'croquill_alert', 'code_block', 'math_block']);
 
-function fragment(doc: RichNode, from: number, to: number): RichNode {
+export function fragment(doc: RichNode, from: number, to: number): RichNode {
   return doc.copy(Fragment.fromArray(Array.from({ length: to - from }, (_, i) => doc.child(from + i))));
 }
 
@@ -204,6 +204,11 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   }
   const nodes = parseMarkdownAst(written).children;
   if (nodes.some(hasDefinitions)) return null;
+  // A block that only came along with its neighbour keeps every byte.
+  for (let i = 0; i < newDoc.childCount; i++) {
+    const at = oldDoc.content.content.indexOf(newDoc.child(i)), range = ranges[first + at];
+    if (at >= 0 && written.slice(nodes[i].position!.start.offset!, nodes[i].position!.end.offset!) !== raw.slice(range.from, range.to)) return null;
+  }
   // The writer appends a newline. Only replace the blocks themselves, never their surrounding whitespace.
   const writtenEnd = nodes.at(-1)?.position?.end.offset;
   if (writtenEnd == null || nodes[0].position?.start.offset !== 0 || /[^ \t\r\n]/.test(written.slice(writtenEnd))) return null;

@@ -2,7 +2,7 @@ import type { Ctx } from '@milkdown/kit/ctx';
 import type { Root } from '@milkdown/kit/transformer';
 import { hardbreakFilterNodes, hardbreakSchema, headingSchema, paragraphSchema } from '@milkdown/kit/preset/commonmark';
 import { tableCellSchema, tableHeaderSchema } from '@milkdown/kit/preset/gfm';
-import { Fragment } from '@milkdown/kit/prose/model';
+import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView } from '@milkdown/kit/prose/view';
 import { isBareHtmlBreak } from './fidelity';
@@ -58,6 +58,10 @@ export function parseHtmlBreaks() {
     return tree;
   };
 }
+
+/** A line break where the source has to stay on one line. One with a tag of its own keeps it. */
+const tagBreak = (node: RichNode) => node.type.name !== 'hardbreak' || isBareHtmlBreak(String(node.attrs.croquillHtmlBreak || '')) ? node :
+  node.type.create({ ...node.attrs, isInline: false, croquillHtmlBreak: '<br />' }, null, node.marks);
 
 /** Keep each original tag on its own node, so deleting the break deletes the tag. */
 export function configureHtmlBreaks(ctx: Ctx): void {
@@ -145,9 +149,7 @@ export function configureHtmlBreaks(ctx: Ctx): void {
           runner: (state, node) => {
             const paragraph = node.firstChild;
             if (node.childCount === 1 && paragraph?.type.name === 'paragraph') {
-              state.openNode('tableCell').next(Fragment.fromArray(paragraph.content.content.map(child =>
-                child.type.name === 'hardbreak' && !isBareHtmlBreak(String(child.attrs.croquillHtmlBreak || ''))
-                  ? child.type.create({ ...child.attrs, isInline: false, croquillHtmlBreak: '<br />' }, null, child.marks) : child))).closeNode();
+              state.openNode('tableCell').next(Fragment.fromArray(paragraph.content.content.map(tagBreak))).closeNode();
             } else schema.toMarkdown.runner(state, node);
           },
         },
@@ -158,7 +160,11 @@ export function configureHtmlBreaks(ctx: Ctx): void {
     const schema = previous(innerCtx);
     return { ...schema, toMarkdown: { ...schema.toMarkdown, runner: (state, node) => {
       // The stock heading writer also drops its last break, including an explicit HTML tag.
-      state.openNode('heading', undefined, { depth: node.attrs.level }).next(node.content).closeNode();
+      // An ATX heading is one line. A heading with an underline can have several, but no empty one.
+      const depth = node.attrs.level, { content } = node.content;
+      const last = content.map(child => child.type.name !== 'hardbreak').lastIndexOf(true);
+      state.openNode('heading', undefined, { depth }).next(Fragment.fromArray(content.map((child, i) =>
+        depth > 2 || i > last || !i || content[i - 1].type.name === 'hardbreak' ? tagBreak(child) : child))).closeNode();
     } } };
   });
 }

@@ -1,5 +1,6 @@
 import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import { LEAD, RESERVED, SPACE, SPACE_REFERENCE, STAND_IN, TAB, TAB_REFERENCE, writeSpaces } from './draft-marks';
+import { isEmptyRichParagraph } from './empty-paragraph-writer';
 import { hasEquivalentMarkdownBody } from './fidelity';
 
 /**
@@ -45,8 +46,9 @@ function markText(block: RichNode, place: Place): RichNode {
     if (place !== 'cell' && isNewline(node)) { lines.at(-1)!.end = node; lines.push({ nodes: [] }); }
     else lines.at(-1)!.nodes.push(node);
   }
-  // A line of nothing but spaces is an empty line.
-  for (const line of lines) if (line.nodes.every(isBlank)) line.nodes = [];
+  // A line of nothing but spaces is an empty line, also behind a `<br>` that is its only content.
+  const isTag = (node: RichNode) => node.type.name === 'hardbreak';
+  for (const line of lines) if (line.nodes.every(node => isBlank(node) || isTag(node))) line.nodes = line.nodes.filter(isTag);
   let last = lines.length - 1;
   while (last > 0 && !lines[last].nodes.length) last--;
   const content = lines.flatMap(({ nodes, end }, i) => {
@@ -115,22 +117,39 @@ export function adoptMarks(doc: RichNode, from: RichNode): void {
 
 const STAND_INS = new RegExp(`${STAND_IN}(\\d+)${STAND_IN}`, 'g');
 
-/** The paragraphs that take the place of blocks which cannot be read back, by editor node. They stay
- * known as long as the node does, so a block that was not written right the last time is not
- * checked against the editor later either, when only its neighbours change. */
+/** The blocks that take the place of others in the draft's document, by editor node: the paragraphs for
+ * blocks which cannot be read back, and lists that need a tag in their first item. They stay known as
+ * long as the node does, so a block that was not written right the last time is not checked against the
+ * editor later either, when only its neighbours change. */
 export class StandIns {
-  private readonly blocks = new WeakMap<RichNode, { paragraph: RichNode; id: string; source: string }>();
+  private readonly blocks = new WeakMap<RichNode, { node: RichNode; id?: string; source?: string }>();
   private readonly sources = new Map<string, string>();
   private count = 0;
 
-  has(block: RichNode): boolean { return this.blocks.has(block); }
+  has(block: RichNode): boolean { return this.blocks.get(block)?.id !== undefined; }
 
   /** Let a paragraph stand for `block`, whose Markdown is `source`. Returns its text in the draft. */
   add(block: RichNode, source: string): string {
     const id = String(++this.count), text = STAND_IN + id + STAND_IN, { schema } = block.type;
-    this.blocks.set(block, { paragraph: schema.nodes.paragraph.create(null, schema.text(text)), id, source });
+    this.blocks.set(block, { node: schema.nodes.paragraph.create(null, schema.text(text)), id, source });
     this.sources.set(id, source);
     return text;
+  }
+
+  /** To the parser an empty item right below an indented code block is text. Give the lists that start
+   * with one there a `<br />` in it, so the code block can stay as it is. Whether there are any. */
+  tagItemsBelowCode(doc: RichNode): boolean {
+    let above: RichNode | undefined, found = false;
+    doc.forEach(block => {
+      const item = block.firstChild, first = item?.firstChild;
+      if (above?.type.name === 'code_block' && item?.type.name === 'list_item' && isEmptyRichParagraph(first) && !this.blocks.has(block)) {
+        const line = first!.copy(Fragment.from(block.type.schema.nodes.hardbreak.create({ croquillHtmlBreak: '<br />' })));
+        this.blocks.set(block, { node: block.copy(block.content.replaceChild(0, item.copy(item.content.replaceChild(0, line)))) });
+        found = true;
+      }
+      if (!isEmptyRichParagraph(block)) above = block;
+    });
+    return found;
   }
 
   /** The document that belongs to the draft. */
@@ -139,8 +158,8 @@ export class StandIns {
     for (let i = 0; i < doc.childCount; i++) {
       const entry = this.blocks.get(doc.child(i));
       if (!entry) continue;
-      this.sources.set(entry.id, entry.source);
-      content = content.replaceChild(i, entry.paragraph);
+      if (entry.id !== undefined) this.sources.set(entry.id, entry.source!);
+      content = content.replaceChild(i, entry.node);
     }
     return content === doc.content ? doc : doc.copy(content);
   }

@@ -2,7 +2,7 @@ import type { Ctx } from '@milkdown/kit/ctx';
 import { remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import type { Root } from '@milkdown/kit/transformer';
 import type { Handle } from 'mdast-util-to-markdown';
-import { escapeCellPipes, escapeLiteralText, guardLineStart, headingContentRange } from './inline-source';
+import { escapeCellPipes, escapeLiteralText, guardHeadingEnd, guardLineStart, headingContentRange } from './inline-source';
 
 interface SourceNode {
   type: string;
@@ -151,6 +151,7 @@ const writeSourceText: Handle = (node, parent, state, info) => {
   if (state.stack.includes('tableCell')) return escapeCellPipes(value);
   const siblings = ((parent as SourceNode | undefined)?.children || []) as SourceNode[], index = siblings.indexOf(node as SourceNode);
   const next = siblings[index + 1];
+  if (!next && state.stack.includes('headingAtx')) return guardHeadingEnd(value);
   // A backslash or two spaces before a line ending would turn a soft break into a hard one.
   if (isSoftBreak(next)) {
     if (/(?:^|[^\\])(?:\\\\)*\\$/.test(value)) value += '\\';

@@ -1,24 +1,25 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { isEmptyRichParagraph, lastContentIndex, takesCaretParagraph } from './empty-paragraph-writer';
-import { guardLineStart } from './inline-source';
+import { escapeCellPipes, guardHeadingEnd, guardLineStart } from './inline-source';
 
-const SPREAD_LIST_TYPES = new Set(['list_item', 'bullet_list', 'ordered_list']);
+/** What a list item shows in front of its text is only its place in the list around it. An undone or
+ * moved item can still have the values of another place. */
+const itemPlace = (a: RichNode) => a.type.name === 'list_item' ? { label: a.attrs.label, listType: a.attrs.listType } : {};
 
-/** Attributes the source does not decide: splitting a list item inherits spread:true on a newly
- * 1-paragraph item while remark parses spread:false, and an item's label is only its place in the list. */
+/** Splitting a list item inherits spread:true on a newly 1-paragraph item while remark parses spread:false. */
+const LISTS = new Set(['list_item', 'bullet_list', 'ordered_list']);
 function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   if (a.type !== b.type) return false;
   const { name } = a.type;
   if (name === 'heading') return a.attrs.level === b.attrs.level;
-  if (!SPREAD_LIST_TYPES.has(name)) return a.sameMarkup(b);
-  return a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...(name === 'list_item' ? { label: a.attrs.label } : {}) }, b.marks);
+  if (name === 'footnote_definition') return a.attrs.label === b.attrs.label;
+  return LISTS.has(name) ? a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...itemPlace(a) }, b.marks) : a.sameMarkup(b);
 }
 
 /** The same document, apart from the numbers shown in front of list items. */
 export function sameDocument(a: RichNode, b: RichNode): boolean {
   if (a === b) return true;
-  if (a.isText || a.childCount !== b.childCount ||
-      !a.hasMarkup(b.type, a.type.name === 'list_item' ? { ...b.attrs, label: a.attrs.label } : b.attrs, b.marks)) return a.eq(b);
+  if (a.isText || a.childCount !== b.childCount || !a.hasMarkup(b.type, { ...b.attrs, ...itemPlace(a) }, b.marks)) return a.eq(b);
   for (let i = 0; i < a.childCount; i++) if (!sameDocument(a.child(i), b.child(i))) return false;
   return true;
 }
@@ -49,20 +50,24 @@ function edgeless(block: RichNode): RichNode[] {
   return result;
 }
 
-/** The writer may have put a backslash in front of a line, so that it does not start another block. */
-function guardedText(line: readonly RichNode[], at: number): string | null {
-  if (at && !isNewline(line[at - 1])) return null;
-  let rest = '';
-  for (let i = at; i < line.length && !isNewline(line[i]); i++) rest += line[i].isText ? line[i].text : 'x';
-  return guardLineStart(line[at].text!, rest, !line.slice(0, at).some(isNewline));
+/** Text as the writer has to spell it here: with a backslash in front of what would start another
+ * block, end the table cell or close the heading. */
+function writtenText(nodes: readonly RichNode[], at: number, block: RichNode, inCell: boolean): string {
+  const text = nodes[at].text!;
+  if (inCell) return escapeCellPipes(text);
+  if (block.type.name === 'heading') return at === nodes.length - 1 ? guardHeadingEnd(text) : text;
+  if (at && !isNewline(nodes[at - 1])) return text;
+  let line = '';
+  for (let i = at; i < nodes.length && !isNewline(nodes[i]); i++) line += nodes[i].isText ? nodes[i].text : 'x';
+  return guardLineStart(text, line, !nodes.slice(0, at).some(isNewline));
 }
 
 function sameText(parsed: RichNode, edited: RichNode, inCell: boolean): boolean {
-  const left = edgeless(parsed), right = edgeless(edited), guards = !inCell && edited.type.name === 'paragraph';
+  const left = edgeless(parsed), right = edgeless(edited);
   return left.length === right.length && left.every((node, i) => {
     const other = right[i];
-    if (node.eq(other) || writtenBreak(node, other)) return true;
-    return guards && node.isText && other.isText && node.sameMarkup(other) && node.text === guardedText(right, i);
+    return node.eq(other) || writtenBreak(node, other) ||
+      node.isText && other.isText && node.sameMarkup(other) && node.text === writtenText(right, i, edited, inCell);
   });
 }
 
