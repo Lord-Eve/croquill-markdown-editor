@@ -128,6 +128,7 @@ describe('untouched source through the real app', () => {
   const above = '* 首\n\n中  \n行\n\n', below = '\n|左|右|\n|-|-|\n|一|二|\n\n+ 尾\n';
   const between = (source: string) => source.includes('\r\n')
     ? above.replaceAll('\n', '\r\n') + source + below.replaceAll('\n', '\r\n') : above + source + below;
+  const inside = between;
 
   // Section 4: [original, caret, keys, after the keys, typed, after typing]. Without keys the third text is unused.
   type Row = [original: string, where: Place, keys: string[], afterKeys: string, typed: string, afterTyping: string];
@@ -228,7 +229,10 @@ describe('untouched source through the real app', () => {
       ['    码\n\n> * 甲\n', { before: '甲' }, ['Enter'], '    码\n\n> * <br />\n> * 甲\n', '丙', '    码\n\n> * <br />\n> * 丙甲\n'],
       // Two spaces would make the paragraph part of the list.
       ['- 甲\n\n乙\n', { before: '乙' }, [' ', ' '], '- 甲\n\n&#x20; 乙\n', '丁', '- 甲\n\n&#x20; 丁乙\n'],
-      // Two lists with the same marker would become one.
+      // Two lists with the same marker would become one. The new one takes another marker.
+      ['甲\n\n\n\n- 乙\n  + 丙\n', { empty: 0 }, ['-', ' '], '甲\n\n*\n\n- 乙\n  + 丙\n', '丁', '甲\n\n* 丁\n\n- 乙\n  + 丙\n'],
+      ['甲\n\n\n\n3. 乙\n4. 丙\n', { empty: 0 }, ['1', '.', ' '], '甲\n\n1)\n\n3. 乙\n4. 丙\n', '丁', '甲\n\n1) 丁\n\n3. 乙\n4. 丙\n'],
+      ['> 甲\n>\n>\n>\n> - 乙\n>   + 丙\n', { empty: 0 }, ['-', ' '], '> 甲\n>\n> *\n>\n> - 乙\n>   + 丙\n', '丁', '> 甲\n>\n> * 丁\n>\n> - 乙\n>   + 丙\n'],
       ['* 甲\n\n乙\n\n* 丙\n', { after: '乙' }, ['Backspace', 'Backspace'], '- 甲\n\n* 丙\n', '丁', '- 甲丁\n\n* 丙\n'],
       ['甲\n\n\n\n\n\n- 乙\n', { empty: 0 }, ['-', 'Enter'], '甲\n\n-\n\n<br />\n\n- 乙\n', '丁', '甲\n\n- 丁\n\n<br />\n\n- 乙\n'],
       ['甲\n\n\n\n\n\n* 乙\n', { empty: 0 }, ['-', 'Enter'], '甲\n\n-\n\n\n\n* 乙\n', '丁', '甲\n\n- 丁\n\n\n\n* 乙\n'],
@@ -247,8 +251,16 @@ describe('untouched source through the real app', () => {
       // The space in front of the paragraph is not part of the protected block above it.
       ['1. 甲\n\n   乙\n[TOC]\n\n 丙\n-   丁\n', { before: '丙' }, ['Enter'], '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 丙\n-   丁\n', '戊', '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 戊丙\n-   丁\n'],
     ],
+    // The other cells of a table, also when there are several with the same text or with none.
+    cells: [
+      ['|甲|乙|丙|\n|:-|-:|-|\n|丁|||\n||||\n', { empty: 0 }, ['字'], '|甲|乙|丙|\n|:-|-:|-|\n|丁|字||\n||||\n', '文', '|甲|乙|丙|\n|:-|-:|-|\n|丁|字文||\n||||\n'],
+      ['|甲|乙|丙|\n|:-|-:|-|\n|丁|||\n||||\n', { after: '丁' }, ['Backspace'], '|甲|乙|丙|\n|:-|-:|-|\n||||\n||||\n', '文', '|甲|乙|丙|\n|:-|-:|-|\n|文|||\n||||\n'],
+      ['|是|是|否|\n|:-|-:|-|\n|否|否|否|\n', { after: '是' }, ['字'], '|是字|是|否|\n|:-|-:|-|\n|否|否|否|\n', '文', '|是字文|是|否|\n|:-|-:|-|\n|否|否|否|\n'],
+    ],
     // Characters in the edited block itself.
     text: [
+      // A line further down in an item that needs a backslash.
+      ['*  甲\n   乙\n*  丁\n', { before: '乙' }, ['#', ' '], '*  甲\n   \\# 乙\n*  丁\n', '丙', '*  甲\n   \\# 丙乙\n*  丁\n'],
       // These edits do not change the syntax tree.
       ['[甲](http://a.b)\n', { after: 'a.b' }, [' '], '[甲](http://a.b )\n', 'c', '[甲](http://a.b c)\n'],
       ['> [!NOTE]\n>甲  \n>乙 [丙](http://a.b)\n>\n>* 丁\n', { after: 'a.b' }, [' '], '> [!NOTE]\n>甲  \n>乙 [丙](http://a.b )\n>\n>* 丁\n', 'c', '> [!NOTE]\n>甲  \n>乙 [丙](http://a.b c)\n>\n>* 丁\n'],
@@ -271,13 +283,46 @@ describe('untouched source through the real app', () => {
       ['* 甲 乙\r\n  $丙 丁\r\n', { after: '甲' }, ['$'], '* 甲$ 乙\r\n  $丙 丁\r\n', '戊', '* 甲$戊 乙\r\n  $丙 丁\r\n'],
       ['![甲](a.png)\r\n乙\r\n==\r\n', { before: '乙' }, ['#'], '![甲](a.png)\r\n#乙\r\n==\r\n', '丁', '![甲](a.png)\r\n#丁乙\r\n==\r\n'],
     ],
+    // The other lines of a list or a quote while one item moves or is added. New lines are indented as
+    // far as the text of the item they belong to: a checkbox does not count, and neither does the space
+    // that a `>` takes along.
+    items: [
+      ['* [ ] 甲\n* [X] 乙\n* [ ] 丙\n', { after: '丙' }, ['Tab'], '* [ ] 甲\n* [X] 乙\n  * [ ] 丙\n', '丁', '* [ ] 甲\n* [X] 乙\n  * [ ] 丙丁\n'],
+      ['>* 甲\n>* 乙\n>   1) 子\n>\n>丙\n', { after: '乙' }, ['Tab'], '>* 甲\n>   * 乙\n>     1. 子\n>\n>丙\n', '丁', '>* 甲\n>   * 乙丁\n>     1. 子\n>\n>丙\n'],
+      ['> [!TIP]\n>1) 甲\n>2) 乙\n>\n>丙  \n>丁\n', { after: '乙' }, ['Tab'], '> [!TIP]\n>1) 甲\n>    1) 乙\n>\n>丙  \n>丁\n', '戊', '> [!TIP]\n>1) 甲\n>    1) 乙戊\n>\n>丙  \n>丁\n'],
+      ['*  甲\n*  乙\n   + 子\n*  丙\n', { before: '丙' }, ['Tab'], '*  甲\n*  乙\n   + 子\n   + 丙\n', '丁', '*  甲\n*  乙\n   + 子\n   + 丁丙\n'],
+      ['* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n', { after: '丙' }, ['Enter'], '* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n* [ ] <br />\n', '丁', '* [ ] 甲\n* [X] 乙\n  * [ ] 子\n* [ ] 丙\n* [ ] 丁\n'],
+      // A new paragraph of an item goes in as far as the item does.
+      ['*  甲乙\n*  丙\n   1) 子\n', { after: '甲' }, ['Enter', 'Backspace'], '*  甲\n\n   乙\n*  丙\n   1) 子\n', '丁', '*  甲\n\n   丁乙\n*  丙\n   1) 子\n'],
+      ['>* [ ] 甲乙\n>* [X] 丙\n', { after: '甲' }, ['Enter', 'Backspace'], '>* [ ] 甲\n>\n>   乙\n>* [X] 丙\n', '丁', '>* [ ] 甲\n>\n>   丁乙\n>* [X] 丙\n'],
+      // Without its first item an ordered list gets other numbers. Nothing else of it changes.
+      ['3) 甲\n4) 乙  \n   反\n5) [X] 丙\n   ~~~js\n   码\n   ~~~\n', { before: '甲' }, ['Shift+Tab'], '甲\n\n3) 乙  \n   反\n4) [X] 丙\n   ~~~js\n   码\n   ~~~\n', '丁',
+        '丁甲\n\n3) 乙  \n   反\n4) [X] 丙\n   ~~~js\n   码\n   ~~~\n'],
+      // A list typed right below a list goes on in it. The new item has no checkbox.
+      ['* [X] 甲\n* [ ] 乙\n\n\n\n丙\n', { empty: 0 }, ['-', ' '], '* [X] 甲\n* [ ] 乙\n* \n\n丙\n', '丁', '* [X] 甲\n* [ ] 乙\n* 丁\n\n丙\n'],
+      // The title of an alert is not in the editor's document. The list below it is like one in any quote.
+      ['> [!TIP]\n>* 甲\n>* 乙\n>* 丙\n>  1) 子\n', { after: '乙' }, ['Shift+Tab'], '> [!TIP]\n>* 甲\n>\n>乙\n>\n>* 丙\n>  1) 子\n', '丁', '> [!TIP]\n>* 甲\n>\n>乙丁\n>\n>* 丙\n>  1) 子\n'],
+      // The parser has the text of an item start at its checkbox when it does not start with plain characters.
+      ['* [ ] **粗** 乙\n* [X] 丙\n', { before: '**粗' }, ['Enter'], '* [ ] <br />\n* [ ] **粗** 乙\n* [X] 丙\n', '丁', '* [ ] <br />\n* [ ] 丁**粗** 乙\n* [X] 丙\n'],
+      ['* [X] `码` 乙\n* [ ] 丙\n', { after: '码` ' }, ['Enter'], '* [X] `码` \n* [X] 乙\n* [ ] 丙\n', '丁', '* [X] `码` \n* [X] 丁乙\n* [ ] 丙\n'],
+      ['* [X] **粗**\n* [ ] 丙\n* [X] 戊\n', { after: '丙' }, ['Tab'], '* [X] **粗**\n  * [ ] 丙\n* [X] 戊\n', '丁', '* [X] **粗**\n  * [ ] 丙丁\n* [X] 戊\n'],
+    ],
   };
+  // The same for the last block of a file. The editor has a paragraph of its own below it.
+  const tag = [...'<kbd>K</kbd>'];
+  tables['the end of the file'] = [
+    ['>甲\n>\n>\n>\n>乙  \n>丙\n', { after: '甲' }, tag, '>甲<kbd>K</kbd>\n>\n>\n>\n>乙  \n>丙\n', '丁', '>甲<kbd>K</kbd>丁\n>\n>\n>\n>乙  \n>丙\n'],
+    ['3) 甲\n4) 乙\n5) 丙\n', { after: '甲' }, tag, '3) 甲<kbd>K</kbd>\n4) 乙\n5) 丙\n', '丁', '3) 甲<kbd>K</kbd>丁\n4) 乙\n5) 丙\n'],
+    ['*  甲\n*  乙\n   + 子\n', { after: '甲' }, tag, '*  甲<kbd>K</kbd>\n*  乙\n   + 子\n', '丁', '*  甲<kbd>K</kbd>丁\n*  乙\n   + 子\n'],
+    ['* [ ] 甲\n* [X] 乙\n', { after: '甲' }, tag, '* [ ] 甲<kbd>K</kbd>\n* [X] 乙\n', '丁', '* [ ] 甲<kbd>K</kbd>丁\n* [X] 乙\n'],
+    ['> [!TIP]\n>甲\n>\n>* 乙\n', { after: '甲' }, tag, '> [!TIP]\n>甲<kbd>K</kbd>\n>\n>* 乙\n', '丁', '> [!TIP]\n>甲<kbd>K</kbd>丁\n>\n>* 乙\n'],
+  ];
   const rows = Object.entries(tables).flatMap(([table, list]) => list.map(row => [table, ...row] as const));
 
   /** The idle writer after every key, before and after typing, then undo step by step. Afterwards the
    * same keys in one go, saved at once. */
   it.concurrent.each(rows)('table %s: %j at %j with %j', (table, original, where, keys, afterKeys, typed, afterTyping) => withApp(async app => {
-    const source = between(original);
+    const between = (text: string) => table === 'the end of the file' ? above + text : inside(text), source = between(original);
     await app.open(source);
     await app.place(where);
     const steps = [await app.state()];
@@ -383,6 +428,89 @@ describe('untouched source through the real app', () => {
     expect((await app.state()).text).toBe(between(expected));
   }), 30000);
 
+  // The same text loaded once more is a document of its own. Nothing of the last one may be left.
+  const broken: [original: string, where: Place, key: string][] = [
+    ['甲 <kbd>K</kbd> 乙\n\n丙\n', { after: '<kb' }, 'x'], ['* 甲 <kbd>K</kbd> 乙\n* 二\n\n丙\n', { after: '<kb' }, 'x'],
+    ['甲\n\n丙\n', { after: '甲' }, ' '], ['甲\n\n丙\n', { before: '甲' }, ' '], ['- 甲 乙\n  - 子\n\n丙\n', { after: '甲' }, 'Enter'],
+  ];
+  it.concurrent.each(broken.flatMap(row => ['reload', 'another file', 'source mode'].map(way => [...row, way] as const)))(
+    'keeps the rest after the text was loaded again: %j at %j with %s, %s', (original, where, key, way) => withApp(async app => {
+      await app.open(between(original));
+      await app.place(where);
+      await app.press(key);
+      const { text } = await app.state();
+      await app.page.evaluate(async ({ text, way }) => {
+        const { surface } = (window as any).fileApp;
+        if (way === 'another file') await surface.load('别的文件\n');
+        if (way !== 'source mode') { await surface.load(text); return; }
+        await surface.setMode('source');
+        const at = surface.source.state.doc.length;
+        surface.source.dispatch({ changes: { from: at, insert: 'x' } });
+        await surface.setMode('rich'); await surface.setMode('source');
+        surface.source.dispatch({ changes: { from: at, to: at + 1 } });
+        await surface.setMode('rich');
+      }, { text, way });
+      expect(await app.text()).toBe(text);
+      // Not next to the edited block: that one could be written anew together with its neighbours.
+      await app.place({ after: '尾' });
+      await app.press('丁');
+      expect((await app.state()).text).toBe(text.replace('尾', '尾丁'));
+      expect((await app.undo()).text).toBe(text);
+    }), 30000);
+
+  // Section 4 A 2: a block that was broken for a while gets the spelling of its other lines back.
+  it.concurrent.each([
+    '甲 <kbd>K</kbd>  \n__乙__\n', '甲 <kbd>K</kbd>\n---\n', '#  甲 <kbd>K</kbd> ##\n', '*  甲 <kbd>K</kbd>\n*  乙\n   + 子\n', '3) 甲 <kbd>K</kbd>\n4) 乙\n',
+    '|甲 <kbd>K</kbd>|乙|\n|:-|-:|\n|丙|丁|\n', '>甲 <kbd>K</kbd>\n>\n>\n>\n>乙\n', '> [!TIP]\n>甲 <kbd>K</kbd>\n>\n>* 乙\n',
+  ])('writes a repaired block as it was: %j', original => withApp(async app => {
+    const source = between(original), edited = source.replace('<kbd>', '<kbxd>');
+    await app.open(source);
+    await app.place({ after: '<kb' });
+    await app.press('x');
+    expect((await app.state()).text).toBe(edited);
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(edited.replace('尾', '尾字'));
+    await app.place({ after: '<kbx' });
+    await app.press('Backspace');
+    expect((await app.state()).text).toBe(source.replace('尾', '尾字'));
+    expect((await app.undo()).text).toBe(edited.replace('尾', '尾字'));
+    expect((await app.undo()).text).toBe(edited);
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
+  // A click on a checkbox changes the checkbox and nothing else of the item.
+  it.concurrent.each([
+    ['*  [ ] 甲  \n   反\n   1) 子\n*  [X] 乙\n   + 丑\n', '甲', '*  [x] 甲  \n   反\n   1) 子\n*  [X] 乙\n   + 丑\n'],
+    ['*  [ ] 甲\n   1) 子\n*  [X] 乙  \n   反\n   + 丑\n', '乙', '*  [ ] 甲\n   1) 子\n*  [ ] 乙  \n   反\n   + 丑\n'],
+    ['>* [X] **甲** 文\n>  1) 子\n>* [ ] 乙\n', '甲', '>* [ ] **甲** 文\n>  1) 子\n>* [ ] 乙\n'],
+  ])('ticks a task and leaves its lines alone: %j at %s', (original, name, expected) => withApp(async app => {
+    const source = between(original);
+    await app.open(source);
+    await app.page.locator('.milkdown-list-item-block', { hasText: name }).last().locator('.label-wrapper').first().click();
+    expect((await app.state()).text).toBe(between(expected));
+    await app.reopens(between(expected));
+    await app.place({ after: '尾' });
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
+  // An undone block has new nodes. Its items are still those of the file.
+  it.concurrent.each([
+    ['* 甲\n* 乙\n* 丙\n', { after: '乙' }, 'Shift+Tab', '* 甲\n\n乙\n\n* 丙\n'],
+    ['>* 甲\n>* 乙\n>   1) 子\n>\n>丙\n', { after: '甲' }, 'Shift+Tab', '>甲\n>\n>* 乙\n>   1) 子\n>\n>丙\n'],
+    ['+   甲\n\n+   乙\n\n    > 引\n\n+   丙\n', { after: '引' }, 'Shift+Tab', '+   甲\n\n乙\n\n> 引\n\n+   丙\n'],
+  ] as [string, Place, string, string][])('knows the items of an undone list: %j at %j with %s', (original, where, key, expected) => withApp(async app => {
+    const source = between(original);
+    await app.open(source);
+    await app.place(where);
+    await app.press('Delete');
+    await app.idle();
+    expect((await app.undo()).text).toBe(source);
+    await app.press(key);
+    expect((await app.state()).text).toBe(between(expected));
+    expect((await app.undo()).text).toBe(source);
+  }), 30000);
+
   // Without its end tag the block goes on to the end of the file for a parser.
   it.concurrent.each([
     ['<pre>\n甲\n</pre>\n', '</pre>'],
@@ -419,6 +547,19 @@ describe('untouched source through the real app', () => {
     expect((await app.state()).text).toBe(edited.replace('尾', '尾字'));
     for (let step = 0; step < 2; step++) await app.undo();
     expect(await app.text()).toBe(source);
+  }), 30000);
+
+  // Right below indented code the parser takes such a list for text. Without the code it needs backslashes,
+  // also behind an empty paragraph, and only this block does.
+  it('writes no more than the block below anew when the code above it is gone', () => withApp(async app => {
+    const source = between('    码\n\n\n\n3. 甲\n4. 乙\n');
+    await app.open(source);
+    await app.page.evaluate(() => {
+      const view = (window as any).fileApp.surface.richView();
+      view.state.doc.forEach((node: any, pos: number) => { if (node.type.name === 'code_block') view.dispatch(view.state.tr.delete(pos, pos + node.nodeSize)); });
+    });
+    expect((await app.state()).text).toBe(between('\n\n3\\. 甲\n4\\. 乙\n'));
+    expect((await app.undo()).text).toBe(source);
   }), 30000);
 
   it('finds the opened text again when an undone list shows other numbers', () => withApp(async app => {
@@ -462,6 +603,76 @@ describe('untouched source through the real app', () => {
     await app.place({ before: '甲' });
     await app.page.keyboard.insertText(mark);
     expect((await app.state()).text).toBe(between(mark + '甲\n'));
+  }), 30000);
+
+  // Such a character typed later on: no number that stands for a block may reach the file.
+  it.concurrent.each([
+    ['甲 <kbd>K</kbd> 后\n\n乙\n\n丙\n', { after: '<kb' }, 'x', false], ['甲 <kbd>K</kbd> 后\n\n乙\n\n丙\n', { after: '<kb' }, 'x', true],
+    ['甲\n\n乙\n\n丙\n', { after: '甲' }, ' ', false], ['甲\n\n乙\n\n丙\n', { after: '甲' }, ' ', true],
+  ] as [string, Place, string, boolean][])('keeps the text when such a character comes in later: %j at %j with %j, Enter %s', (original, where, key, enter) => withApp(async app => {
+    await app.open(between(original));
+    const texts: string[] = [];
+    await app.place(where);
+    await app.press(key);
+    texts.push((await app.state()).text);
+    await app.place({ after: '乙' });
+    if (enter) { await app.press('Enter'); texts.push((await app.state()).text); }
+    await app.press('\uFDD0');
+    expect((await app.state()).text).toBe(enter ? texts.at(-1)!.replace('乙\n\n\n\n', '乙\n\n\uFDD0\n\n') : texts.at(-1)!.replace('乙', '乙\uFDD0'));
+    for (const text of texts.reverse()) {
+      expect((await app.undo()).text).toBe(text);
+      // Another edit in the document as it is now, and back again.
+      await app.place({ after: '丙' });
+      await app.press('丁');
+      expect((await app.state()).text).toBe(text.replace('丙', '丙丁'));
+      expect((await app.undo()).text).toBe(text);
+    }
+    // Deleted by hand it leaves nothing behind either, also when the text is another one by then.
+    const [text] = texts.slice(-1);
+    for (const others of [[], ['尾']]) {
+      await app.place({ after: '乙' });
+      await app.press('\uFDD0');
+      await app.idle();
+      for (const place of others) { await app.place({ after: place }); await app.press('字'); await app.idle(); await app.place({ after: '\uFDD0' }); }
+      await app.press('Backspace');
+      const now = others.length ? text.replace('尾', '尾字') : text;
+      expect((await app.state()).text).toBe(now);
+      await app.place({ after: '丙' });
+      await app.press('丁');
+      expect((await app.state()).text).toBe(now.replace('丙', '丙丁'));
+      expect((await app.undo()).text).toBe(now);
+    }
+  }), 40000);
+
+  it('writes without a draft when a block in it has lost its source', () => withApp(async app => {
+    const original = between('甲 <kbd>K</kbd> 后\n\n丙\n'), edited = original.replace('<kbd>', '<kbxd>');
+    await app.open(original);
+    await app.place({ after: '<kb' });
+    await app.press('x');
+    expect((await app.state()).text).toBe(edited);
+    // This must not happen. If it does, neither the number of the block nor `undefined` may get into the file.
+    await app.page.evaluate(() => { const { sources } = (window as any).fileApp.surface.standIns; sources.set = () => sources; sources.clear(); });
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(edited.replace('尾', '尾字'));
+  }), 30000);
+
+  it('still writes the text when keeping the old spelling fails', () => withApp(async app => {
+    const original = between('甲\n\n丙\n');
+    await app.open(original);
+    // This must not happen either.
+    await app.page.evaluate(() => { const { surface } = (window as any).fileApp; surface.serializeWhole = () => { throw Error('on purpose'); }; });
+    await app.place({ after: '尾' });
+    await app.press('字');
+    const { text } = await app.state();
+    expect(text).toContain('尾字');
+    await app.reopens(text);
+    await app.page.evaluate(() => { delete (window as any).fileApp.surface.serializeWhole; });
+    await app.place({ after: '丙' });
+    await app.press('丁');
+    expect((await app.state()).text).toBe(text.replace('丙', '丙丁'));
+    for (let step = 0; step < 2; step++) await app.undo();
+    expect(await app.text()).toBe(original);
   }), 30000);
 
   it.concurrent.each([['* 甲\n\n```\n码\n', '* 甲\n\n```\n码\n```\n\n字\n'], ['* 甲\n\n```\n码', '* 甲\n\n```\n码\n```\n\n字']])(
@@ -648,6 +859,27 @@ describe('untouched source through the real app', () => {
       return data.getData('text/plain');
     });
     expect(plain).toBe('甲 \n\n乙\n 丙\n\n-  丁\n');
+  }), 30000);
+
+  // As plain text a copy is Markdown. It needs a reference in the same places as the file.
+  it.concurrent.each([
+    ['- 甲 乙\n  - 子\n', { after: '甲' }, 'Enter', '- 甲\n- &#x20;乙\n  - 子\n'],
+    ['- 甲\n\n乙\n', { before: '乙' }, ' ', '- 甲\n\n 乙\n'],
+    ['甲\n\n乙\n', { before: '乙' }, 'Tab', '甲\n\n&#x20;   乙\n'],
+  ] as [string, Place, string, string][])('copies as plain text what the file has: %j at %j with %s', (original, where, key, expected) => withApp(async app => {
+    const { page } = app;
+    await app.open(original);
+    await app.place(where);
+    await app.press(key);
+    expect((await app.state()).text).toBe(expected);
+    await page.keyboard.press('Control+a');
+    const copied = (type: string) => page.evaluate(type => {
+      const data = new DataTransfer();
+      document.querySelector('#rich-root .ProseMirror')!.dispatchEvent(new ClipboardEvent(type, { clipboardData: data, bubbles: true, cancelable: true }));
+      return data.getData('text/plain');
+    }, type);
+    expect(await copied('copy')).toBe(expected);
+    expect(await copied('cut')).toBe(expected);
   }), 30000);
 
   // Section 4 G.

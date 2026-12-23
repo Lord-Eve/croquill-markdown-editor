@@ -5,7 +5,7 @@ import { dropIndicatorPlugin } from '@milkdown/kit/plugin/cursor';
 import { trailingConfig } from '@milkdown/kit/plugin/trailing';
 import { isImageFile } from './images';
 import { hasFileTransfer } from './file-drop';
-import { commandsCtx, editorViewCtx, nodesCtx, parserCtx, serializerCtx, remarkPluginsCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
+import { commandsCtx, editorViewCtx, editorViewOptionsCtx, nodesCtx, parserCtx, serializerCtx, remarkPluginsCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import { docSchema, emphasisKeymap, emphasisStarInputRule, emphasisUnderscoreInputRule, headingKeymap, wrapInHeadingInputRule, inlineCodeInputRule, inlineCodeKeymap, strongInputRule, strongKeymap, syncListOrderPlugin } from '@milkdown/kit/preset/commonmark';
 import { insertTableCommand, strikethroughInputRule, strikethroughKeymap } from '@milkdown/kit/preset/gfm';
 import { imageBlockSchema } from '@milkdown/kit/component/image-block';
@@ -18,7 +18,7 @@ import type { EditorView as RichView } from '@milkdown/kit/prose/view';
 import { setBlockType, wrapIn } from '@milkdown/kit/prose/commands';
 import { wrapInList, liftListItem, sinkListItem } from '@milkdown/kit/prose/schema-list';
 import { closeHistory, undo as richUndo, redo as richRedo } from '@milkdown/kit/prose/history';
-import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
+import { Fragment, type Node as RichNode, type Slice } from '@milkdown/kit/prose/model';
 import { Prec, EditorState, EditorSelection, Transaction } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, undo, redo } from '@codemirror/commands';
@@ -178,6 +178,12 @@ function handleHeadingStart(view: RichView, event: KeyboardEvent): boolean {
   return true;
 }
 
+/** The ranges of the top-level blocks of a text. */
+function blockRanges(text: string): { from: number; to: number }[] {
+  const { prefix, body } = splitFrontmatter(text);
+  return parseMarkdownAst(body).children.map(node => ({ from: prefix.length + node.position!.start.offset!, to: prefix.length + node.position!.end.offset! }));
+}
+
 /** Map pending text edits back to their original blocks, keeping list markers and whitespace. */
 function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, serialized: string, plainExtension = hasPlainExtension(raw)): string {
   if (!plainExtension && !/<[a-z]/i.test(raw)) return serialized;
@@ -254,8 +260,10 @@ export class MarkdownSurface {
   private richSnapshot?: RichNode;
   private richOriginDocument?: RichNode;
   private drafted?: Drafted;
-  private plainDraft = false; // The text contains characters that the draft uses as marks.
-  private readonly standIns = new StandIns(text => this.parseRich(text));
+  private plainFile = false; // The opened text contains characters that the draft uses as marks.
+  private plainDraft = false; // There is no draft: such characters are in the document now or were there before the last edit.
+  private standIns = new StandIns(text => this.parseRich(text));
+  private readonly settledLeads = new Map<string, string>();
   private readonly readBack = new WeakMap<RichNode, boolean>();
   /** The top-level blocks in the draft. */
   private blockIndex: BlockIndex | null = null;
@@ -537,12 +545,13 @@ export class MarkdownSurface {
           const { doc = undefined, drafted = undefined } = known ?? this.richExactDrafts.get(key) ?? { doc: this.richOriginDocument };
           this.raw = restored;
           this.drafted = drafted;
-          if (doc) adoptMarks(document, doc);
+          this.plainDraft = !this.markedDocument(document);
+          if (doc && !this.plainDraft) this.adoptDocument(document, doc);
           // The block index of a known source was kept with it: no reparse of a long document.
           this.blockIndex = known?.index ? this.restoreIndex(known.index, document) : this.indexPublished(this.draft, document);
         } else {
           if (changedContext) this.blockIndex = null;
-          this.raw = this.serializeRich();
+          this.raw = this.writeRich(document);
           if (this.listMovePlan?.doc === document) this.writeListMovePlan(document, this.listMovePlan);
         }
         this.richSnapshot = document;
@@ -909,10 +918,12 @@ export class MarkdownSurface {
     try {
       if (!matchesRichDocument(this.parseRich(candidate), doc.copy(Fragment.from(node)))) return;
     } catch { return; }
-    const delta = candidate.length - source.text.length, { ranges } = this.blockIndex, { draft } = this;
+    const delta = candidate.length - source.text.length, index = copyIndex(this.blockIndex), { ranges } = this.blockIndex, { draft } = this;
     ranges[block].to += delta;
     for (let i = block + 1; i < ranges.length; i++) { ranges[i].from += delta; ranges[i].to += delta; }
-    this.raw = this.publish(draft.slice(0, source.at) + candidate + draft.slice(source.at + source.text.length));
+    const text = this.publish(draft.slice(0, source.at) + candidate + draft.slice(source.at + source.text.length));
+    if (text === null) this.blockIndex = index;
+    else this.raw = text;
   }
 
   /** A kept block index for the restored draft; the restored document is equal to the one it was made for. */
@@ -954,7 +965,7 @@ export class MarkdownSurface {
     this.releaseOrigin?.();
     this.releaseOrigin = retainMarkdown(splitFrontmatter(text).body);
     this.richOriginText = text;
-    this.plainDraft = RESERVED.test(text);
+    this.plainFile = this.plainDraft = RESERVED.test(text);
     this.finalLineEnding = text ? /[\r\n][ \t]*$/.test(text) : undefined;
     this.originalRanges = new WeakMap();
   }
@@ -972,25 +983,32 @@ export class MarkdownSurface {
     return index;
   }
 
-  private get draft(): string { return this.drafted?.raw === this.raw ? this.drafted.draft : this.raw; }
+  private get draft(): string { return !this.plainDraft && this.drafted?.raw === this.raw ? this.drafted.draft : this.raw; }
+
+  /** The document with marks for the draft, or null when it contains the characters used for them. */
+  private markedDocument(doc: RichNode): RichNode | null { return this.plainFile ? null : markEdgeSpaces(doc, this.richOriginDocument); }
 
   /** The document as the draft has it. */
   private draftedDocument(doc: RichNode): RichNode {
-    const marked = this.plainDraft ? null : markEdgeSpaces(doc, this.richOriginDocument);
-    if (marked) return this.standIns.apply(marked);
-    // Text with the characters of the marks in it: write the document without them from now on.
-    if (!this.plainDraft) { this.plainDraft = true; this.drafted = undefined; this.blockIndex = null; }
-    return doc;
+    const marked = this.plainDraft ? null : this.markedDocument(doc);
+    return marked ? this.standIns.apply(marked) : doc;
   }
 
-  /** The text for the file from a draft. The block index belongs to that draft. */
-  private publish(draft: string): string {
-    if (this.plainDraft) return draft;
-    const text = publishDraft(draft, this.standIns, () => {
-      if (this.blockIndex) return this.blockIndex.ranges;
-      const { prefix, body } = splitFrontmatter(draft);
-      return parseMarkdownAst(body).children.map(node => ({ from: prefix.length + node.position!.start.offset!, to: prefix.length + node.position!.end.offset! }));
+  /** An undone step brought `document` back. What is known of the blocks of the equal document `from`
+   * holds for its blocks, too. */
+  private adoptDocument(document: RichNode, from: RichNode): void {
+    adoptMarks(document, from, (block, same) => {
+      this.standIns.adopt(block, same);
+      const origin = this.originalRanges.get(same);
+      if (origin !== undefined) this.originalRanges.set(block, origin);
     });
+  }
+
+  /** The text for the file from a draft, or null when a placeholder is left in it. The block index
+   * belongs to that draft. */
+  private publish(draft: string): string | null {
+    const text = this.plainDraft ? draft : publishDraft(draft, this.standIns, this.settledLeads, () => this.blockIndex?.ranges ?? blockRanges(draft));
+    if (text === null) return null;
     this.drafted = text === draft ? undefined : { raw: text, draft };
     this.standIns.prune([draft, ...[...this.richEnterSources, ...this.richExactDrafts.values()].map(entry => entry.drafted?.draft ?? '')]);
     return text;
@@ -1019,15 +1037,29 @@ export class MarkdownSurface {
     return result;
   }
 
-  private serializeRich(): string {
+  /** The Markdown of the editor document. A mistake in the code that keeps its old spelling must not keep
+   * the text out of the file: the document is written anew then. */
+  private writeRich(doc: RichNode): string {
+    try { return this.serializeRich(); } catch (error) {
+      console.error(error);
+      this.plainDraft = true;
+      this.drafted = undefined;
+      this.blockIndex = null;
+      const { prefix } = splitFrontmatter(this.raw);
+      return settleWritten(this.serializeRichDocument(doc, prefix, prefix, this.writeWholeBody(doc, doc, prefix)), this.richDefaultNewline, () => true);
+    }
+  }
+
+  private serializeRich(withoutDraft = false): string {
     const doc = this.richView().state.doc;
     const options: PreserveOptions = {
       numberInsertedListItems: this.numberListEnter, lineEnding: this.richDefaultNewline, finalLineEnding: this.finalLineEnding,
     };
     // Characters used as marks in one of the two documents turn the draft off for both.
-    for (const either of [this.richSnapshot, doc]) if (either) this.draftedDocument(either);
-    const mark = (doc: RichNode) => this.plainDraft ? doc : markEdgeSpaces(doc, this.richOriginDocument)!;
-    const after = mark(doc), before = this.richSnapshot && mark(this.richSnapshot);
+    const [marked, last] = [doc, this.richSnapshot].map(either => either && this.markedDocument(either));
+    this.plainDraft = withoutDraft || !marked || last === null;
+    const [after, before] = this.plainDraft ? [doc, this.richSnapshot] : [marked!, last!];
+    if (withoutDraft) this.blockIndex = null; // It belongs to the draft already that did not work out.
     const writer: BlockWriter = {
       parse: text => this.parseRich(text),
       readsBack: block => this.readsBack(block),
@@ -1052,26 +1084,27 @@ export class MarkdownSurface {
       if (local !== null) {
         // The document does not tell how a line break or the underline of a heading was spelled.
         if (index && lineEnds(local) !== ends) this.keepSource(index);
-        return this.publish(local);
+        return this.publish(local) ?? this.serializeRich(true);
       }
-      this.keepSource();
     }
+    if (!this.forceFullSerialization) this.keepSource();
     // Without any text the file is empty.
-    if (lastContentIndex(doc) < 0) {
-      const { prefix } = splitFrontmatter(this.raw);
-      this.blockIndex = this.indexPublished(prefix, doc);
-      return this.publish(prefix);
-    }
-    const result = this.serializeWhole(before, after, writer, options);
+    const result = lastContentIndex(doc) < 0 ? splitFrontmatter(this.raw).prefix : this.serializeWhole(before, after, writer, options);
     this.blockIndex = this.indexPublished(result, doc);
-    return this.publish(result);
+    return this.publish(result) ?? this.serializeRich(true);
   }
 
   /** The draft of the whole document, for edits that cannot be checked in their own place. */
   private serializeWhole(before: RichNode | undefined, after: RichNode, writer: BlockWriter, options: PreserveOptions): string {
-    const input = this.richInput === undefined || this.richInput === this.raw ? this.draft : this.richInput;
+    const { draft, standIns } = this, hide = (doc: RichNode) => this.plainDraft ? doc : standIns.apply(doc);
+    // What the edit starts from. A broken block that was edited has its own source there. Such a source
+    // can take in the blocks below it for the parser, so there is a second try with the stand-in.
+    const bases = before && !this.plainDraft ? [standIns.reveal(draft, before, after)] : [];
+    if (bases[0]?.draft !== draft) bases.push({ draft, doc: hide(before ?? after) });
+    // The block in the place of a broken one is most likely still broken.
+    if (bases.length > 1) this.addStandIns(before, after, writer);
     const read = new Map<string, RichNode | null>();
-    let target = this.standIns.apply(after);
+    let target = hide(after);
     const accepts = (candidate: string) => {
       if (!read.has(candidate)) {
         let parsed: RichNode | null = null;
@@ -1081,24 +1114,33 @@ export class MarkdownSurface {
       const parsed = read.get(candidate);
       return !!parsed && matchesRichDocument(parsed, target);
     };
-    const write = () => this.serializeRichDocument(target, input, this.richOriginText);
+    const write = () => {
+      const written = this.writeWholeBody(target, this.richSnapshot ? this.draftedDocument(this.richSnapshot) : target, draft);
+      return bases.map(base => this.serializeRichDocument(target, this.richInput === undefined || this.richInput === this.raw ? base.draft : this.richInput,
+        this.richOriginText, written));
+    };
     let serialized = write();
     // A brand-new untitled document has no opening bytes and uses the writer's default ending.
     const keeps = before && !!(this.raw || this.richOriginText || !this.options.isUntitled?.());
     const attempt = (scope?: PreserveOptions['scope']) => {
-      if (!keeps) return settleEmptyParagraphs(serialized, serialized, this.richDefaultNewline, accepts);
-      const old = this.standIns.apply(before), inline = preserveInlineEdit(this.draft, old, target, serialized);
-      return !scope && inline !== serialized && accepts(inline) ? inline :
-        preserveUntouchedSource(this.draft, serialized, old, target, accepts, { ...options, scope });
+      if (!keeps) return settleEmptyParagraphs(serialized[0], serialized[0], this.richDefaultNewline, accepts);
+      // Without a check only the stand-ins make sure that every block has its counterpart.
+      for (let i = scope === 'unchecked' ? bases.length - 1 : 0; i < bases.length; i++) {
+        const { draft, doc } = bases[i], inline = scope ? '' : preserveInlineEdit(draft, doc, target, serialized[i]);
+        const result = !scope && inline !== serialized[i] && accepts(inline) ? inline :
+          preserveUntouchedSource(draft, serialized[i], doc, target, accepts, { ...options, scope });
+        if (result !== null) return result;
+      }
+      return null;
     };
     let result = attempt();
-    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && this.standIns.tagItemsBelowCode(after, before)]) {
+    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && standIns.tagItemsBelowCode(after, before)]) {
       if (result !== null || !adapt()) continue;
-      target = this.standIns.apply(after);
+      target = hide(after);
       serialized = write();
       result = attempt();
     }
-    return result ?? (keeps ? attempt('neighbours') : null) ?? this.serializeAnew(serialized, accepts, () => keeps ? attempt('unchecked') : null);
+    return result ?? (keeps ? attempt('neighbours') : null) ?? this.serializeAnew(serialized.at(-1)!, accepts, () => keeps ? attempt('unchecked') : null);
   }
 
   /** The last resort: a freshly written document, if that at least reads back as the editor shows it.
@@ -1130,6 +1172,17 @@ export class MarkdownSurface {
   /** Empty paragraphs are written as marks (src/empty-paragraphs.ts), which parse as such but never reach a file. */
   private writeRichBody(document: RichNode): string {
     return withEmptyParagraphMarks(() => this.inlineRaw!.serialize(() => this.crepe!.editor.action(ctx => ctx.get(serializerCtx)(document))));
+  }
+
+  /** The plain text of a copy with spaces at the edges of its lines: Markdown by the same rules as the
+   * file. Empty for any other copy. Those are left to the clipboard plugin, and so is a text on its own. */
+  private writeCopiedText({ content }: Slice): string {
+    const isText = ({ childCount, firstChild }: Fragment): boolean => childCount === 1 && (firstChild!.isText || isText(firstChild!.content));
+    const doc = content.childCount && !isText(content) ? this.richView().state.doc.type.createAndFill(null, content) : null;
+    const marked = doc && markEdgeSpaces(doc, undefined);
+    if (!marked || marked === doc) return '';
+    const draft = this.crepe!.editor.action(ctx => ctx.get(serializerCtx)(marked));
+    return publishDraft(draft, this.standIns, new Map(this.settledLeads), () => blockRanges(draft)) ?? '';
   }
 
   /** Markdown that is rendered as HTML for the clipboard. */
@@ -1209,6 +1262,8 @@ export class MarkdownSurface {
       return false;
     }
     this.unreliableRich = undefined;
+    this.drafted = undefined; // The new document has only what the file has, also when the same text comes back.
+    this.standIns = new StandIns(text => this.parseRich(text));
     const oldSuppress = this.suppress;
     this.suppress = true;
     try {
@@ -1283,6 +1338,7 @@ export class MarkdownSurface {
       crepe.editor.config(ctx => {
         ctx.update(headingKeymap.key, keys => ({ ...keys, DowngradeHeading: { shortcuts: [] } }));
         ctx.update(trailingConfig.key, config => ({ ...config, getNode: state => caretParagraph(config.getNode(state)) }));
+        ctx.update(editorViewOptionsCtx, options => ({ ...options, clipboardTextSerializer: slice => this.writeCopiedText(slice) }));
         configureHtmlBreaks(ctx);
         configureEmptyListItems(ctx);
         configureInlineSource(ctx);

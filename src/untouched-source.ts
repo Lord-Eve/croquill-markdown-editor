@@ -145,17 +145,16 @@ function literalBlock(raw: string, oldValue: string, nextValue: string): string 
 }
 
 /** A text node can span soft line breaks inside quotes or indented paragraphs.
- * Its source slice contains the literal continuation prefixes; its value does not. */
+ * Its source slice contains the literal continuation prefixes; its value does not. The value does not
+ * have the backslashes of the source either, so only the prefix comes from the old line. */
 function textLines(raw: string, written: string, oldValue: string, value: string): string {
   const oldLines = raw.split(newline), newLines = written.split(newline);
   const before = oldValue.split(newline), after = value.split(newline);
   if (before.length !== oldLines.length || after.length !== newLines.length) return written;
-  const map = correspondence(before, after);
+  const map = correspondence(before, after), prefix = (line: string, i: number) => i ? /^[ \t>]*/.exec(line)![0] : '';
   const result = newLines.map((line, i) => {
     const j = map[i];
-    if (j === undefined) return line;
-    const old = oldLines[j].replace(/[ \t]+$/, '');
-    return old.endsWith(before[j]) && line.endsWith(after[i]) ? old.slice(0, old.length - before[j].length) + after[i] : line;
+    return j === undefined ? line : prefix(oldLines[j], j) + line.slice(prefix(line, i).length);
   });
   return joinSourceLines(result, raw, map, written.match(newline)?.[0] ?? '\n');
 }
@@ -329,11 +328,15 @@ function renderParagraphEdit(
   return joinParts(parts, eols, eol);
 }
 
+/** The checkbox at the end of the marker of a task. */
+const CHECKBOX = /\[[ \txX]\][ \t]*$/;
+
 const isEmptyBreakHtml = (node: SourceNode) => node.type === 'html' && node.value === '<br />';
 
 /** The quote markers of one source line, for a new line next to it. A list marker in front of them
- * becomes the indentation of the item's following lines. */
-const quoteIndent = (prefix: string) => prefix.replace(/[^ \t>]/g, ' ');
+ * becomes the indentation of the item's following lines. Those do not go in as far as the text behind a
+ * checkbox, and right behind a `>` the first space is not part of the indentation: `>*` needs three. */
+const quoteIndent = (prefix: string) => prefix.replace(CHECKBOX, '').replace(/>(?=[^ \t>])/g, '> ').replace(/[^ \t>]/g, ' ');
 
 function renderSplitParagraphs(
   oldNode: SourceNode,
@@ -437,6 +440,12 @@ function itemMarker(item: SourceNode, text: string): string {
   return line === head ? head : line.replace(/[ \t]*$/, ' ');
 }
 
+/** The same marker for an item that has another checkbox than `item`, or none. */
+function markerFor(checked: SourceNode['checked'], item: SourceNode, text: string): string {
+  const marker = itemMarker(item, text);
+  return (checked ?? null) === (item.checked ?? null) ? marker : marker.replace(CHECKBOX, '') + (checked == null ? '' : `[${checked ? 'x' : ' '}] `);
+}
+
 /** A list that starts with an empty item, or with another number than 1, cannot interrupt a paragraph.
  * A `<br />` on a line of its own goes on until a blank line, and text right below a table is one more row. */
 function needsBlankLine(above: SourceNode, list: SourceNode, text: string): boolean {
@@ -478,12 +487,23 @@ function indentPast(list: string, columns: number): string {
   return list.slice(0, from) + marker + spaces + pad + lines.map((line, i) => i && line.startsWith(text) ? pad + line : line).join('');
 }
 
+/** The text of a task starts behind its checkbox. The parser has it start at the checkbox when a tag, a
+ * link or something in bold comes first. */
+function behindCheckboxes(node: SourceNode): SourceNode {
+  if (!node.children?.length || !['root', 'list', 'listItem', 'blockquote', 'footnoteDefinition'].includes(node.type)) return node;
+  const children = node.children.map(behindCheckboxes), text = children[0], from = text.children?.[0]?.position?.start;
+  if (node.type === 'listItem' && node.checked != null && text.type === 'paragraph' && from?.offset != null && from.offset > start(text)) {
+    children[0] = { ...text, position: { start: from, end: text.position!.end } };
+  }
+  return children.some((child, i) => child !== node.children![i]) ? { ...node, children } : node;
+}
+
 /** The top-level blocks as the editor has them. A protected block across blank lines, such as
  * `<details>`, is one block there and several nodes here. */
-function editorBlocks(tree: SourceNode, body: string): SourceNode {
-  const nodes = tree.children!, children: SourceNode[] = [];
+function editorBlocks(root: SourceNode, body: string): SourceNode {
+  const tree = behindCheckboxes(root), nodes = tree.children!, children: SourceNode[] = [];
   let i = 0;
-  for (const block of preservedBlocksOf(tree as { children: SourceNode[] }, body)) {
+  for (const block of preservedBlocksOf(root as { children: SourceNode[] }, body)) {
     while (i < nodes.length && start(nodes[i]) < block.from) children.push(nodes[i++]);
     const first = i;
     while (i < nodes.length && start(nodes[i]) < block.to) i++;
@@ -535,19 +555,22 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     return result + body.slice(done, end(list));
   };
 
+  const hasStandIns = next.body.includes(STAND_IN);
+  let titleBlock: RichNode | undefined;
   let wholeBlocksOnly = false, recheckBlankLines = false;
   /** How many of the untouched blocks above and below a change are written anew, too. */
   let reach = { above: 0, below: 0 };
   /** `mark` is the marker character for the items of a list. */
   function render(a: SourceNode, b: SourceNode, oldRich?: RichNode, newRich?: RichNode, quoteDepth = 0, mark?: string): string {
-    const raw = slice(old.body, a), listMark = a.type === 'list' && a.ordered === b.ordered ? mark ?? markerCharacter(raw) : undefined;
+    const raw = slice(old.body, a), listMark = b.type !== 'list' ? undefined : mark ?? (a.type === 'list' && a.ordered === b.ordered ? markerCharacter(raw) : undefined);
     const written = () => listMark ? fresh(b, withMark(b, next.body, listMark)) : fresh(b);
     const same = oldRich && newRich && isUntouched(oldRich, newRich) || a.type === b.type && a.type !== 'root' && !(wholeBlocksOnly && oldRich && newRich) &&
       markdownNodeSignature(a, old.body) === markdownNodeSignature(b, next.body) && sameSource(a, b, old.body, next.body);
-    if (same) return mark && a.type === 'list' ? withMark(a, old.body, mark) : raw;
-    if (a.type !== b.type) return fresh(b);
-    // A stand-in (src/draft-source.ts) has nothing of the old block, apart from the marker of a list.
-    if (a.type !== 'root' && slice(next.body, b).includes(STAND_IN)) return written();
+    // A stand-in (src/draft-source.ts) has nothing of the old block, apart from the marker of a list. A
+    // broken block that was written without one, as with a text that has no draft, gets it now.
+    const standsIn = a.type !== 'root' && hasStandIns && slice(next.body, b).includes(STAND_IN);
+    if (same && (!standsIn || raw.includes(STAND_IN))) return mark && a.type === 'list' ? withMark(a, old.body, mark) : raw;
+    if (a.type !== b.type || standsIn) return written();
     if (a.type === 'heading' && !raw.startsWith('#')) {
       // The text of a heading with an underline is at the start of a line. It must not start a block there.
       const heading = slice(next.body, b), { from, to } = headingContentRange(heading), text = heading.slice(from, to);
@@ -569,7 +592,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       const to = left?.length ? end(left.at(-1)!) - start(a) : from;
       return raw.slice(0, from) + (right?.length ? next.body.slice(start(right[0]), end(right.at(-1)!)) : '') + raw.slice(to);
     }
-    if (a.type === 'listItem' && left?.length && !right?.length) return itemMarker(a, old.body);
+    if (a.type === 'listItem' && left?.length && !right?.length) return markerFor(b.checked, a, old.body);
     if (a.type === 'listItem' && !left?.length && right?.length) {
       // Typing into an empty ordered item keeps its number, `.` or `)` and the spaces after it.
       const marker = orderedMarker(raw), written = fresh(b), writtenMarker = orderedMarker(written);
@@ -577,8 +600,8 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         written.slice(writtenMarker.length + writtenMarker.spacing.length);
     }
     if (!left?.length || !right?.length) return fresh(b);
-    // Keep syntax only while its attributes (e.g. heading level or checkbox) agree.
-    if (markdownNodeSignature({ ...a, children: [] }, old.body) !== markdownNodeSignature({ ...b, children: [] }, next.body)) return written();
+    // Keep syntax only while its attributes (e.g. the level of a heading) agree. A checkbox is part of the marker.
+    if (markdownNodeSignature({ ...a, children: [], checked: b.checked }, old.body) !== markdownNodeSignature({ ...b, children: [] }, next.body)) return written();
     if (!wholeBlocksOnly && a.type === 'paragraph' && b.type === 'paragraph' &&
         (newline.test(raw) || newline.test(slice(next.body, b))) &&
         (left.length !== right.length || left.some(c => c.type !== 'text') || right.some(c => c.type !== 'text'))) {
@@ -587,24 +610,30 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     }
     const nextQuoteDepth = quoteDepth + (a.type === 'blockquote' ? 1 : 0);
     const sequence = ['root', 'list', 'table', 'blockquote', 'listItem'].includes(a.type);
+    // An alert's `[!NOTE]` on a line of its own. The content starts on the next line.
+    const hasTitle = (quote: SourceNode, first: SourceNode, text: string) =>
+      quote.type === 'blockquote' && !!alertTypeOf(quote, text) && /^\[![A-Z]+\][ \t]*$/.test(slice(text, first));
+    const titled = hasTitle(b, right[0], next.body), oldTitled = hasTitle(a, left[0], old.body);
     /** The editor's blocks for these source nodes. The editor adds a paragraph for the caret at the
-     * end, and an empty one in front of a list item's first block that is not text. */
-    const richChildren = (rich: RichNode | undefined, nodes: SourceNode[]): readonly RichNode[] | undefined => {
-      if (!sequence || !rich || rich.type.name === 'croquill_alert') return undefined;
-      const children = rich.content.content;
+     * end, and an empty one in front of a list item's first block that is not text. It has no block for
+     * the title of an alert. */
+    const richChildren = (rich: RichNode | undefined, nodes: SourceNode[], withTitle: boolean): readonly RichNode[] | undefined => {
+      if (!sequence || !rich) return undefined;
+      const children = withTitle ? [titleBlock ??= rich.type.schema.text('[!]'), ...rich.content.content] : rich.content.content;
       if (children.length === nodes.length) return children;
       if (children.length !== nodes.length + 1) return undefined;
       if (a.type === 'root' && isEmptyRichParagraph(rich.lastChild)) return children.slice(0, -1);
       return a.type === 'listItem' && isEmptyRichParagraph(rich.firstChild) && nodes[0].type !== 'paragraph' ? children.slice(1) : undefined;
     };
-    const oldBlocks = richChildren(oldRich, left), newBlocks = richChildren(newRich, right), aligned = !!oldBlocks && !!newBlocks;
+    const oldBlocks = richChildren(oldRich, left, oldTitled), newBlocks = richChildren(newRich, right, titled), aligned = !!oldBlocks && !!newBlocks;
     const sigs = (nodes: SourceNode[], text: string) => nodes.map(node => markdownNodeSignature(node, text));
     const oldSigs = sigs(left, old.body), nextSigs = sigs(right, next.body);
     // Extra blank lines are paragraphs only in these two containers (src/empty-paragraphs.ts).
     const flow = a.type === 'root' || a.type === 'blockquote';
     const blank = flow ? { old: left.map(isEmptyParagraph), next: right.map(isEmptyParagraph) } : undefined;
     const pairs = flow ? { old: left.map(blankOf), next: right.map(blankOf) } : undefined;
-    const map = aligned
+    // Cells stay in their columns. By their content one empty cell would stand for another one.
+    const map = a.type === 'tableRow' && left.length === right.length ? left.map((_, i) => i) : aligned
       ? correspondence([...oldBlocks], [...newBlocks], oldSigs, nextSigs, pairs)
       : correspondence(oldSigs, nextSigs, undefined, undefined, pairs);
     if (!sequence && left.length !== right.length) {
@@ -617,10 +646,6 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       /[ \t]*$/.exec(old.body.slice(i ? end(left[i - 1]) : 0, start(left[i])))![0] : '';
     const gap = (i: number) => old.body.slice(end(left[i - 1]), start(left[i]) - indent(i).length);
     const newlines = (s: string) => s.match(/\r\n|\r|\n/g)?.length ?? 0;
-    // An alert's `[!NOTE]` on a line of its own. The content starts on the next line.
-    const hasTitle = (quote: SourceNode, first: SourceNode, text: string) =>
-      quote.type === 'blockquote' && !!alertTypeOf(quote, text) && /^\[![A-Z]+\][ \t]*$/.test(slice(text, first));
-    const titled = hasTitle(b, right[0], next.body), oldTitled = hasTitle(a, left[0], old.body);
     /** Quote markers in front of a new line at `i`: those of the nearest old line before it, else after it. */
     const markers = (i: number): string | null => {
       if (a.type !== 'blockquote') return '';
@@ -682,16 +707,20 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         if (prefix !== null) return below ? eol + prefix : blankLine(prefix) + eol + prefix;
       }
       const sampleGap = sequence && left.length > 1 ? gap(Math.min((map[i - 1] ?? 0) + 1, left.length - 1)) : undefined;
-      return sampleGap !== undefined && (a.type === 'list' || newlines(sampleGap) >= newlines(nextGap)) ? sampleGap : nextGap;
+      if (sampleGap !== undefined && (a.type === 'list' || newlines(sampleGap) >= newlines(nextGap))) return sampleGap;
+      // How far a new item of a nested list goes in, or a new paragraph of an item, depends on the old one there.
+      const prefix = a.type === 'list' ? linePrefix(old.body, start(a)) : a.type === 'listItem' ? itemIndent(0) : undefined;
+      return prefix === undefined || !newlines(nextGap) ? nextGap : blankLine(prefix).repeat(newlines(nextGap) - 1) + eol + prefix;
     };
     /** What stands in front of the first line of an old block in a list item, on a line of its own. */
     const itemIndent = (at: number) => linePrefix(old.body, start(left[at]));
     /** The marker of a list item with the way to its first block. After an empty paragraph that block
      * is on the next line, unless the item already had it next to its marker. */
     const itemStart = () => {
-      if (!startsBelow(b, next.body)) return itemMarker(a, old.body);
-      if (map[0] === 0 && left[0].type === right[0].type) return old.body.slice(start(a), start(left[0]));
-      return itemMarker(a, old.body) + eol + itemIndent(map[0] ?? 0);
+      const marker = markerFor(b.checked, a, old.body);
+      if (!startsBelow(b, next.body)) return marker;
+      if (marker === itemMarker(a, old.body) && map[0] === 0 && left[0].type === right[0].type) return old.body.slice(start(a), start(left[0]));
+      return marker + eol + itemIndent(map[0] ?? 0);
     };
     const itemGap = (i: number) => {
       const at = map[i], list = right[i];
@@ -708,8 +737,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       return parts[0] + parts[1] + indent;
     };
     let result = a.type === 'listItem' ? itemStart() : leading(left, map[0] ?? 0);
-    const numbering = !wholeBlocksOnly && options.numberInsertedListItems && a.type === 'list' && a.ordered && b.ordered
-      ? listNumbering(left, map) : null;
+    const numbering = !wholeBlocksOnly && a.type === 'list' && a.ordered && b.ordered ? listNumbering(left, map, b.start ?? 1) : null;
     // One list has one marker character (`-`, `*` or `+`, or the `.` / `)` after a number).
     // New and rewritten items take the list's own, so the list stays one list. Only the number changes: the delimiter, spacing and content stay as rendered.
     const item = (text: string, i: number) => {
@@ -847,24 +875,32 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       return text.slice(Math.max(0, own));
     }
 
-    /** The unchanged blocks within `reach` of a changed, added or removed one. */
+    /** The unchanged blocks within `reach` of a changed, added or removed one. Empty paragraphs on the way
+     * do not count. */
     function besideChanges(): Set<number> {
       const beside = new Set<number>();
+      const take = (at: number, step: 1 | -1, count: number) => {
+        for (; count > 0 && kept(at); at += step) {
+          beside.add(at);
+          if (!blank!.next[at]) count--;
+        }
+      };
       for (let i = 0; i <= right!.length; i++) {
         const above = i ? map[i - 1] : -1, below = i < right!.length ? map[i] : left!.length;
         if (above !== undefined && below === above + 1 && (!i || kept(i - 1)) && (i === right!.length || kept(i))) continue;
-        for (let far = 0; far < reach.above; far++) if (kept(i - 1 - far)) beside.add(i - 1 - far);
-        for (let far = 0; far < reach.below; far++) if (kept(i + far)) beside.add(i + far);
+        take(i - 1, -1, reach.above);
+        take(i, 1, reach.below);
       }
       return beside;
     }
 
-    /** Leaving a list in the middle splits it. The second list keeps the source of its untouched items. */
+    /** Leaving a list in the middle splits it. The second list keeps the source of its untouched items.
+     * An item is a new node when its number changes, but what it contains is not. */
     function splitList(left: SourceNode[], i: number): number | undefined {
       if (!aligned || !flow || right![i].type !== 'list') return undefined;
-      const items = new Set(newBlocks[i].content.content);
+      const texts = new Set(newBlocks[i].content.content.map(item => item.firstChild));
       const from = map.slice(0, i).reverse().find(at => at !== undefined && left[at].type === 'list');
-      return from !== undefined && oldBlocks[from].content.content.some(item => items.has(item)) ? from : undefined;
+      return from !== undefined && oldBlocks[from].content.content.some(item => texts.has(item.firstChild)) ? from : undefined;
     }
   }
   function rootTail(tail: string, oldLast: SourceNode | undefined, newLast: SourceNode): string {
@@ -874,10 +910,12 @@ export function preserveUntouchedSource(original: string, serialized: string, be
   function lineStart(offset: number): number {
     return Math.max(old.body.lastIndexOf('\n', offset - 1), old.body.lastIndexOf('\r', offset - 1)) + 1;
   }
-  function listNumbering(items: SourceNode[], map: (number | undefined)[]) {
+  /** The numbers of a list that got new items, or that starts at another number since its first items are gone. */
+  function listNumbering(items: SourceNode[], map: (number | undefined)[], first: number) {
     const markers = items.map(node => orderedMarker(old.body.slice(start(node))));
     if (markers.some(marker => !marker)) return null;
-    const numbers = insertedItemNumbers(markers.map(marker => marker!.number), map);
+    const own = markers.map(marker => marker!.number), numbers = options.numberInsertedListItems ? insertedItemNumbers(own, map) :
+      map[0] !== undefined && own[map[0]] !== first ? Array.from(map, (_, i) => first + i) : null;
     return numbers && { numbers, delimiter: markers[0]!.delimiter };
   }
   const tried = new Set<string>();

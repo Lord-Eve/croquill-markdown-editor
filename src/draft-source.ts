@@ -34,6 +34,17 @@ function rememberOpened(doc: RichNode): void {
   });
 }
 
+const clean = new WeakSet<RichNode>();
+/** Whether the text or an attribute somewhere in a node contains the characters used as marks. */
+function hasReserved(node: RichNode): boolean {
+  if (clean.has(node)) return false;
+  const found = (value: unknown) => typeof value === 'string' && RESERVED.test(value);
+  if (node.isText) return found(node.text) || node.marks.some(mark => Object.values(mark.attrs).some(found));
+  if (Object.values(node.attrs).some(found) || node.content.content.some(hasReserved)) return true;
+  clean.add(node);
+  return false;
+}
+
 const rawMarks = (spaces: string, space = SPACE) => spaces.replace(/[ \t]/g, char => char === ' ' ? space : TAB);
 const referenceFirst = (spaces: string) => (spaces[0] === ' ' ? SPACE_REFERENCE : TAB_REFERENCE) + rawMarks(spaces.slice(1));
 
@@ -95,15 +106,11 @@ function markBlock(node: RichNode, place: Place): RichNode {
  * alone are empty. A block without such spaces stays the same object. `opened` is the document as
  * it was read from the file. Null when the text itself contains the characters used as marks. */
 export function markEdgeSpaces(doc: RichNode, opened: RichNode | undefined): RichNode | null {
+  const blocks = doc.content.content;
+  if (blocks.some(hasReserved)) return null;
   if (opened) rememberOpened(opened);
-  let content = doc.content;
-  for (let i = 0; i < doc.childCount; i++) {
-    const child = doc.child(i);
-    if (!marked.block.has(child) && RESERVED.test(child.textContent + String(child.attrs.value ?? ''))) return null;
-    const next = markBlock(child, 'block');
-    if (next !== child) content = content.replaceChild(i, next);
-  }
-  return content === doc.content ? doc : doc.copy(content);
+  const result = blocks.map(block => markBlock(block, 'block'));
+  return result.some((block, i) => block !== blocks[i]) ? doc.copy(Fragment.fromArray(result)) : doc;
 }
 
 /** The document for a copy with formats. A copied text can start with a space, which HTML only has when
@@ -118,13 +125,23 @@ export function referenceLeads(node: RichNode): RichNode {
   })));
 }
 
+function adoptOpened(node: RichNode, same: RichNode): void {
+  if (node === same) return;
+  if (node.isTextblock) { if (reopened.has(same)) reopened.add(node); }
+  else if (node.childCount === same.childCount) node.forEach((child, _offset, i) => adoptOpened(child, same.child(i)));
+}
+
 /** An undone step brings a document back with new nodes for the blocks it changed. They belong to the
- * same draft as those of the equal document `from`, so they get the same marks. */
-export function adoptMarks(doc: RichNode, from: RichNode): void {
+ * same draft as those of the equal document `from`, so they get the same marks. They stay nodes of their
+ * own: the next edit is found by the nodes that it leaves alone. `adopt` gets every new block, as the
+ * draft has it, and the one it is equal to. */
+export function adoptMarks(doc: RichNode, from: RichNode, adopt: (block: RichNode, same: RichNode) => void): void {
   if (doc.childCount !== from.childCount) return;
   doc.forEach((child, _offset, i) => {
     const same = from.child(i);
-    if (child !== same) marked.block.set(child, marked.block.get(same) ?? same);
+    if (child === same) return;
+    adoptOpened(child, same);
+    adopt(markBlock(child, 'block'), markBlock(same, 'block'));
   });
 }
 
@@ -155,6 +172,12 @@ export class StandIns {
   constructor(private readonly parse: (markdown: string) => RichNode) {}
 
   has(block: RichNode): boolean { return !!this.blocks.get(block)?.stands; }
+
+  /** A block that an undone step brought back takes the place of the one it is equal to. */
+  adopt(block: RichNode, same: RichNode): void {
+    const entry = this.blocks.get(same);
+    if (entry) this.blocks.set(block, entry);
+  }
 
   /** Let a number stand for `block`, whose Markdown is `source`. Returns its text in the draft. A block
    * keeps the stand-in it has: the present draft contains it. */
@@ -205,9 +228,26 @@ export class StandIns {
     return content === doc.content ? doc : doc.copy(content);
   }
 
-  /** The draft with the Markdown of the blocks themselves. */
-  expand(draft: string): string {
-    return draft.includes(STAND_IN) ? draft.replace(STAND_INS, (_text, id?: string, inTable?: string) => this.sources.get(id ?? inTable!)!) : draft;
+  /** The draft with the Markdown of the blocks themselves, or of those in `only`. */
+  expand(draft: string, only?: Set<string>): string {
+    return !draft.includes(STAND_IN) ? draft : draft.replace(STAND_INS, (text: string, own?: string, inTable?: string) => {
+      const id = own ?? inTable!;
+      return only && !only.has(id) ? text : this.sources.get(id) ?? text;
+    });
+  }
+
+  /** What an edit from `before` to `after` starts from: the draft and the document that belongs to it. A
+   * block that the edit changed has its own Markdown there and no stand-in, which has nothing of the lines
+   * that stay as they are. */
+  reveal(draft: string, before: RichNode, after: RichNode): { draft: string; doc: RichNode } {
+    const kept = new Set(after.content.content), edited = new Set<string>();
+    let { content } = before;
+    before.forEach((block, _offset, i) => {
+      const entry = this.blocks.get(block);
+      if (entry?.stands && !kept.has(block)) edited.add(entry.stands.id);
+      else if (entry) content = content.replaceChild(i, entry.node);
+    });
+    return { draft: edited.size ? this.expand(draft, edited) : draft, doc: before.copy(content) };
   }
 
   /** Forget the sources that none of the kept drafts uses. */
@@ -218,38 +258,41 @@ export class StandIns {
   }
 }
 
-const settled = new Map<string, string>();
-
 /** Spaces at the start of a paragraph stay spaces unless they would move it, e.g. into the list
  * above it. `before` is the Markdown from the block above up to this one. */
 function settleLeads(before: string, block: string): string {
-  const key = before + LEAD + block, cached = settled.get(key);
-  if (cached !== undefined) return cached;
   const runs = new RegExp(LEAD + '+', 'g');
-  const result = block.replace(runs, (run, at: number) => {
+  return block.replace(runs, (run, at: number) => {
     const rest = (from: number, to?: number) => writeSpaces(block.slice(from, to).replace(runs, ''));
     const head = before + rest(0, at), tail = rest(at + run.length);
     return hasEquivalentMarkdownBody(head + tail, head + ' '.repeat(run.length) + tail) ? run : SPACE_REFERENCE + run.slice(1);
   });
-  if (settled.size > 50) settled.clear();
-  settled.set(key, result);
-  return result;
 }
 
-/** The text for the file. `blocks` gives the ranges of the top-level blocks in the draft. */
-export function publishDraft(draft: string, standIns: StandIns, blocks: () => readonly { from: number; to: number }[]): string {
+/** The text for the file. `blocks` gives the ranges of the top-level blocks in the draft. `settled` has
+ * the blocks that started with spaces the last time, as they were written, and gets those of this text.
+ * Null when a placeholder is left over: it must never get into the file in the place of a text. */
+export function publishDraft(draft: string, standIns: StandIns, settled: Map<string, string>,
+  blocks: () => readonly { from: number; to: number }[]): string | null {
   if (!RESERVED.test(draft)) return draft;
-  const text = standIns.expand(draft);
-  if (!text.includes(LEAD)) return writeSpaces(text);
-  let result = '', done = 0, above = 0;
-  for (const { from, to } of blocks()) {
-    if (from === to) continue; // An empty paragraph.
-    const block = standIns.expand(draft.slice(from, to));
-    if (block.includes(LEAD)) {
-      result += standIns.expand(draft.slice(done, from)) + settleLeads(writeSpaces(standIns.expand(draft.slice(above, from))), block);
-      done = to;
+  let text = standIns.expand(draft);
+  if (text.includes(LEAD)) {
+    const last = new Map(settled);
+    settled.clear();
+    let result = '', done = 0, above = 0;
+    for (const { from, to } of blocks()) {
+      if (from === to) continue; // An empty paragraph.
+      const block = standIns.expand(draft.slice(from, to));
+      if (block.includes(LEAD)) {
+        const before = writeSpaces(standIns.expand(draft.slice(above, from))), key = before + LEAD + block;
+        const spelled = settled.get(key) ?? last.get(key) ?? settleLeads(before, block);
+        settled.set(key, spelled);
+        result += standIns.expand(draft.slice(done, from)) + spelled;
+        done = to;
+      }
+      above = from;
     }
-    above = from;
+    text = result + standIns.expand(draft.slice(done));
   }
-  return writeSpaces(result + standIns.expand(draft.slice(done)));
+  return text.includes(STAND_IN) ? null : writeSpaces(text);
 }

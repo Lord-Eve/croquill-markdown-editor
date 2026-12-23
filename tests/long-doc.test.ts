@@ -218,4 +218,15 @@ describe('long document publishing', () => {
     });
     expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
   }, 60000);
+
+  // Whether a space at the start of a paragraph can stay a space depends on the block above it. Only
+  // the edited paragraph has to be looked at again, however many others there are.
+  it('checks the spaces at the start of other paragraphs once', async () => {
+    const type = (count: number) => page.evaluate(count => (window as any).checks.typeBelowIndentedParagraphs(count), count);
+    const [few, many] = [await type(3), await type(300)];
+    const text = Array.from({ length: 300 }, (_, i) => `  第${i}段\n\n`).join('');
+    expect(many.texts).toEqual(['尾\n', '尾字\n', '尾字字\n'].map(end => text + end));
+    expect(few.parses[0]).toBeGreaterThan(0);
+    expect(many.parses).toEqual(few.parses);
+  }, 30000);
 });

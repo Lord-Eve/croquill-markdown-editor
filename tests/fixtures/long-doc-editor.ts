@@ -253,6 +253,26 @@ export async function editSource(source: string, target: string, action: string)
   } finally { await s.destroy(); }
 }
 
+/** Type at the end of a document in which `count` paragraphs start with spaces. The result is the text
+ * and the number of tokenizer runs over any input, however short, for each typed character. */
+export async function typeBelowIndentedParagraphs(count: number) {
+  const s = makeSurface(), w = window as any;
+  try {
+    await s.load(Array.from({ length: count }, (_, i) => `第${i}段\n\n`).join('') + '尾\n');
+    const view: EditorView = s.richView(), tr = view.state.tr, { doc } = tr;
+    for (let i = 0, pos = 1; i < count; pos += doc.child(i++).nodeSize) tr.insertText('  ', tr.mapping.map(pos));
+    view.dispatch(tr);
+    const texts = [s.getMarkdown()], parses: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      view.dispatch(view.state.tr.insertText('字', view.state.doc.content.size - 1));
+      w.largeInput = 1; w.largeParses = 0;
+      texts.push(s.getMarkdown());
+      parses.push(w.largeParses); w.largeInput = 0;
+    }
+    return { texts, parses };
+  } finally { w.largeInput = 0; await s.destroy(); }
+}
+
 /** Keys and text in a long document (work orders 17 and 18). Each step puts the caret after `needle`, or
  * leaves it where it is, sends the keys and publishes. `parses` counts full reparses, as below. */
 export async function keysAndText(source: string, steps: [needle: string, keys: string[], typed: string][]) {
