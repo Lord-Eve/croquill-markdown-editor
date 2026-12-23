@@ -514,6 +514,28 @@ describe('untouched source through the real app', () => {
     expect(await app.text()).toBe(between(original));
   }), 30000);
 
+  // Right below code a parser takes an empty item for text, so a new list has a tag there. The block below the list
+  // is written anew: indented code would be a part of it, and `3)` starts a list where it did not below the code.
+  it.concurrent.each([
+    ['~~~js\n倏\n~~~\n\n\n\n    倉\n    倌\n', ['/ordered'], '~~~js\n倏\n~~~\n\n1. <br />\n\n```\n倉\n倌\n```\n'],
+    ['~~~js\n倏\n~~~\n\n\n\n    倉\n    倌\n', ['/bullet'], '~~~js\n倏\n~~~\n\n- <br />\n\n```\n倉\n倌\n```\n'],
+    ['$$\n倏\n$$\n\n\n\n    倉\n    倌\n', ['1', '.', ' '], '$$\n倏\n$$\n\n1. <br />\n\n```\n倉\n倌\n```\n'],
+    ['    倏\n    倒\n\n\n\n3) 倉\n4) 倌\n', ['/ordered'], '    倏\n    倒\n\n1. <br />\n\n3\\) 倉\n4\\) 倌\n'],
+  ])('writes a new list below code and the block after it, and nothing else: %j with %j', (source, keys, expected) => withApp(async app => {
+    const texts = [above + source];
+    await app.open(texts[0]);
+    await app.place({ empty: 0 });
+    for (const key of [...keys, '字']) {
+      if (key.startsWith('/')) await app.page.evaluate(format => (window as any).fileApp.surface.format(format), key.slice(1));
+      else await app.press(key);
+      texts.push((await app.state()).text);
+    }
+    expect(texts.slice(-2)).toEqual([above + expected, above + expected.replace('<br />', '字')]);
+    await app.reopens(texts.at(-1)!);
+    for (const text of texts.slice(0, -1).reverse()) expect((await app.undo()).text).toBe(text);
+    for (const text of texts.slice(1)) expect((await app.redo()).text).toBe(text);
+  }), 40000);
+
   // Right below indented code the parser takes such a list for text. Without the code it needs backslashes,
   // also behind an empty paragraph, and only this block does.
   it('writes no more than the block below anew when the code above it is gone', () => withApp(async app => {
@@ -747,6 +769,17 @@ describe('untouched source through the real app', () => {
     await app.press('字');
     expect((await app.state()).text).toBe(original.replace('![', '字!['));
     expect((await app.undo()).text).toBe(original);
+  }), 30000);
+
+  // Without the space the lower one of the two headings is what was there at first.
+  it.concurrent.each([['甲 乙\n===\n', '#', ' 甲 乙\n===\n'], ['## 甲 乙 ##\n', '##', '##  甲 乙 ##\n']])('keeps the spelling of a heading that is split behind a typed space: %j', (heading, empty, spaced) => withApp(async app => {
+    const texts = [heading, spaced, `${empty}\n\n${heading}`, `${empty}\n\n${heading.replace('甲', '字甲')}`].map(between);
+    await app.open(texts[0]);
+    await app.place({ before: '甲' });
+    for (const [i, key] of [' ', 'Enter', '字'].entries()) { await app.press(key); expect((await app.state()).text).toBe(texts[i + 1]); }
+    await app.reopens(texts[3]);
+    for (const text of texts.slice(0, 3).reverse()) expect((await app.undo()).text).toBe(text);
+    for (const text of texts.slice(1)) expect((await app.redo()).text).toBe(text);
   }), 30000);
 
   // Section 4 C 5.

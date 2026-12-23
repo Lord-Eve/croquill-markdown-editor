@@ -43,6 +43,7 @@ function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
 /** The same document, apart from the numbers shown in front of list items and the IDs of headings. */
 export function sameDocument(a: RichNode, b: RichNode): boolean {
   if (a === b) return true;
+  if (a.nodeSize !== b.nodeSize) return false;
   if (a.isText || a.childCount !== b.childCount || !a.hasMarkup(b.type, { ...b.attrs, ...derived(a) }, b.marks)) return a.eq(b);
   for (let i = 0; i < a.childCount; i++) if (!sameDocument(a.child(i), b.child(i))) return false;
   return true;

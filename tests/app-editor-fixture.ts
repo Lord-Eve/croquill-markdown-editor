@@ -2,8 +2,8 @@ import { expect } from 'vitest';
 import type { Page } from '@playwright/test';
 import { currentFile, focusApp, openFileApp } from './app-files-fixture';
 
-/** A caret position: after or before a text, or in the n-th empty paragraph. */
-export type Place = { after: string } | { before: string } | { empty: number };
+/** A caret position: after or before a text, the first one or number `nth`, or in the n-th empty paragraph. */
+export type Place = { after: string; nth?: number } | { before: string; nth?: number } | { empty: number };
 
 /** The app in a page of its own, with a file open in the rich mode. */
 export class App {
@@ -13,11 +13,23 @@ export class App {
     await openFileApp(page, this.baseURL, { files: { [currentFile]: source } });
     await page.evaluate(() => {
       const h = (window as any).fileApp, view = () => h.surface.richView();
-      h.select = (pos: number) => {
+      h.select = (anchor: number, head = anchor) => {
         const v = view(), base = Object.getPrototypeOf(v.state.selection.constructor);
         const TextSelection = base.fromJSON ? base : v.state.selection.constructor;
-        v.dispatch(v.state.tr.setSelection(TextSelection.fromJSON(v.state.doc, { type: 'text', anchor: pos, head: pos })).setMeta('closeHistory$', true));
+        v.dispatch(v.state.tr.setSelection(TextSelection.fromJSON(v.state.doc, { type: 'text', anchor, head })).setMeta('closeHistory$', true));
         v.focus();
+      };
+      h.locate = (where: Place) => {
+        const empty: number[] = [], found: number[] = [];
+        view().state.doc.descendants((node: any, at: number) => {
+          if (node.type.name === 'paragraph' && !node.childCount) empty.push(at + 1);
+          if (!node.isText || 'empty' in where) return;
+          const needle = 'after' in where ? where.after : where.before, hit = node.text.indexOf(needle);
+          if (hit >= 0) found.push(at + hit + ('after' in where ? needle.length : 0));
+        });
+        const pos = 'empty' in where ? empty.at(where.empty) : found[where.nth ?? 0];
+        if (pos === undefined) throw Error('Missing place: ' + JSON.stringify(where));
+        return pos;
       };
       // The blocks as a reader sees them, for a comparison that shares no code with the writer.
       // Spaces at the edges of a line do not count, and in a cell a `<br />` is a line break.
@@ -65,20 +77,9 @@ export class App {
       return s.richTimer === undefined && !!s.richSnapshot?.eq(s.richView().state.doc);
     }, undefined, { timeout: 10000 });
   }
-  place(where: Place) {
-    return this.page.evaluate(where => {
-      const h = (window as any).fileApp, empty: number[] = [];
-      let pos: number | undefined;
-      h.surface.richView().state.doc.descendants((node: any, at: number) => {
-        if (node.type.name === 'paragraph' && !node.childCount) empty.push(at + 1);
-        if (pos !== undefined || !node.isText || 'empty' in where) return;
-        const needle = 'after' in where ? where.after : where.before, hit = node.text.indexOf(needle);
-        if (hit >= 0) pos = at + hit + ('after' in where ? needle.length : 0);
-      });
-      if ('empty' in where) pos = empty.at(where.empty);
-      if (pos === undefined) throw Error('Missing place: ' + JSON.stringify(where));
-      h.select(pos);
-    }, where);
+  /** Put the caret there, or select the text up to `to`. */
+  place(where: Place, to = where) {
+    return this.page.evaluate(([where, to]) => { const h = (window as any).fileApp; h.select(h.locate(where), h.locate(to)); }, [where, to]);
   }
   /** Each key and each typed text is an undo step of its own. */
   async press(key: string) {
@@ -91,6 +92,11 @@ export class App {
   }
   async undo() { await this.page.keyboard.press('Control+z'); return this.state(); }
   async redo() { await this.page.keyboard.press('Control+y'); return this.state(); }
+  /** Several steps before the writer gets to run, as with the keys held down. */
+  async atOnce(command: 'undo' | 'redo', steps: number) {
+    await this.page.evaluate(([command, steps]) => { for (let i = 0; i < Number(steps); i++) (window as any).fileApp.surface.format(command); }, [command, steps]);
+    return this.state();
+  }
   /** Text from another program. */
   paste(text: string) {
     return this.page.evaluate(text => {

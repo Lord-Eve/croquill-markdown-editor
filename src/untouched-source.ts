@@ -31,8 +31,9 @@ export interface PreserveOptions {
   file?: string;
   /** Whether the opened file ended with a line ending. Undefined for an empty file. */
   finalLineEnding?: boolean;
-  /** The source that a changed block had when it was the same as now, as after undo. */
-  recall?: (block: RichNode) => string | undefined;
+  /** The source that a changed block had when it was the same as now, as after undo. `present` is the one it
+   * has before the edit, if the block was there. */
+  recall?: (block: RichNode, present?: string) => string | undefined;
 }
 
 const start = (node: SourceNode) => node.position!.start.offset!;
@@ -857,7 +858,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         else result += insertedGap(i, right[i - 1], right[i]);
       }
       if (right[i].type !== 'list') markAbove = null;
-      const recalled = a.type === 'root' && aligned && canRecall && !kept(i) ? options.recall?.(newBlocks[i]) : undefined;
+      const recalled = a.type === 'root' && aligned && canRecall && !kept(i) ? options.recall?.(newBlocks[i], at === undefined ? undefined : slice(old.body, left[at])) : undefined;
       if (recalled !== undefined) hasRecalled = true;
       if (!wholeBlocksOnly && recalled === undefined && at !== undefined && ['root', 'blockquote', 'listItem'].includes(a.type) &&
           left[at].type === 'paragraph' && right[i].type === 'paragraph' && !(aligned && oldBlocks[at] === newBlocks[i]) &&

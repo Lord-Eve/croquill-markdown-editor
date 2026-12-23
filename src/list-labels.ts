@@ -1,6 +1,19 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { isHistoryTransaction } from '@milkdown/kit/prose/history';
 import { Plugin } from '@milkdown/kit/prose/state';
+import { AttrStep, StepResult, type Mappable } from '@milkdown/kit/prose/transform';
+
+/** Sets an attribute of a list item. An undone edit of a table can leave a row more than there was, and then all
+ * places below it are wrong in the steps before that. The stock step throws an error where it finds a text, and undo
+ * is stuck from there on. This one has no effect. */
+class ItemStep extends AttrStep {
+  apply(doc: RichNode) { return doc.nodeAt(this.pos)?.type.name === 'list_item' ? super.apply(doc) : StepResult.fail('No list item'); }
+  invert(doc: RichNode) { return new ItemStep(this.pos, this.attr, doc.nodeAt(this.pos)!.attrs[this.attr]); }
+  map(mapping: Mappable) {
+    const { pos, deletedAfter } = mapping.mapResult(this.pos, 1);
+    return deletedAfter ? null : new ItemStep(pos, this.attr, this.value);
+  }
+}
 
 /** Keeps the numbers in front of ordered list items up to date, and makes an ordered list of a bullet
  * list that starts with an item from one. It takes the place of Milkdown's `syncListOrderPlugin`. In the
@@ -19,7 +32,7 @@ export const listLabelPlugin = () => new Plugin({
     const number = (list: RichNode, pos: number, first: number) => list.forEach((child, offset, index) => {
       if (child.type !== item) return;
       for (const [name, value] of [['label', `${first + index}.`], ['listType', 'ordered']]) {
-        if (child.attrs[name] !== value) tr.setNodeAttribute(pos + 1 + offset, name, value);
+        if (child.attrs[name] !== value) tr.step(new ItemStep(pos + 1 + offset, name, value));
       }
     });
     state.doc.descendants((node, pos) => {

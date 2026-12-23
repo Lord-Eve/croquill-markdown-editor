@@ -5,7 +5,7 @@ import type { StandIns } from './draft-source';
 import { parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter, markdownNodeSignature } from './fidelity';
 import { caretParagraph, isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { hasPlainExtension } from './rendered-source';
-import { isUntouched, matchesType } from './rich-match';
+import { isUntouched, matchesType, sameDocument } from './rich-match';
 import { haveSameLetters } from './same-source';
 import { matchesRichDocument, needsLastEnding, tailAfter, type PreserveOptions } from './untouched-source';
 
@@ -29,6 +29,28 @@ export function changedBlocks(before: RichNode, after: RichNode): ChangedBlocks 
   while (first < oldEnd && first < newEnd && isUntouched(before.child(first), after.child(first))) first++;
   while (first < oldEnd && first < newEnd && isUntouched(before.child(oldEnd - 1), after.child(newEnd - 1))) { oldEnd--; newEnd--; }
   return lastChange = { before, after, first, oldEnd, newEnd };
+}
+
+/** How far two documents are apart: the number of blocks that differ, and a bit more when one has more blocks than
+ * the other. With as many of them, `changed` has the places. A block can be a new node and still be equal to an
+ * earlier one, as after undo, or as a heading with another ID: `reuse` is `after` with the earlier ones in their
+ * place. All empty paragraphs are equal, so one of them is only known by its place, when no block was added or
+ * removed. */
+export function compareBlocks(before: RichNode, after: RichNode): { distance: number; changed: number[] | null; reuse(): RichNode } {
+  const { first, oldEnd, newEnd } = changedBlocks(before, after), shift = oldEnd - newEnd, found = new Map<number, number>();
+  for (let at = first; at < oldEnd; at++) {
+    // The same place, counted from the start of the change or from its end.
+    const i = [at, at - shift].find(i => i >= first && i < newEnd && !found.has(i) && sameDocument(before.child(at), after.child(i)));
+    if (i !== undefined) found.set(i, at);
+  }
+  const changed = shift ? null : Array.from({ length: newEnd - first }, (_, k) => first + k).filter(i => !found.has(i));
+  return { distance: Math.max(oldEnd, newEnd) - first - found.size + (shift ? 0.5 : 0), changed, reuse: () => {
+    const blocks = after.content.content.map((block, i) => {
+      const at = i < first ? i : i >= newEnd ? i + shift : shift && isEmptyRichParagraph(block) ? undefined : found.get(i);
+      return at === undefined ? block : before.child(at);
+    });
+    return blocks.some((block, i) => block !== after.child(i)) ? after.copy(Fragment.fromArray(blocks)) : after;
+  } };
 }
 
 /** The old block that a changed block `i` was, or was a part of: one that shares some content with it, or
