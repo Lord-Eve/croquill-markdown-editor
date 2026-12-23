@@ -160,7 +160,7 @@ const writeSourceText: Handle = (node, parent, state, info) => {
   if (!state.stack.includes('paragraph')) return value;
   let rest = '';
   for (let at = index + 1; at < siblings.length && !isSoftBreak(siblings[at]); at++) rest += siblings[at].type === 'text' ? siblings[at].value : 'x';
-  return guardLineStart(value, value + rest, !siblings.slice(0, Math.max(index, 0)).some(isSoftBreak));
+  return guardLineStart(value, value + rest, !siblings.slice(0, Math.max(index, 0)).some(sibling => isSoftBreak(sibling) || sibling.type === 'break'));
 };
 
 export function configureInlineSource(ctx: Ctx): void {

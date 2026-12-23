@@ -1,0 +1,195 @@
+import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
+import { LEAD, RESERVED, SPACE, SPACE_REFERENCE, STAND_IN, TAB, TAB_REFERENCE, writeSpaces } from './draft-marks';
+import { hasEquivalentMarkdownBody } from './fidelity';
+
+/**
+ * The writer works on a draft of the file. The draft always reads back exactly as the editor shows
+ * it, so every block of it can be checked. Two things do not read back from Markdown. They have
+ * placeholders in the draft, and `publishDraft` puts the real text in their place:
+ * - The spaces at the edges of a line, which a parser drops. Each one is a mark (src/draft-marks.ts).
+ * - A block whose own Markdown is read as something else, such as a paragraph with half an HTML tag.
+ *   A stand-in paragraph takes its place, so all other blocks are still checked one by one.
+ */
+
+/** Where a text block is: the first paragraph of a list item with more content, or of a task item,
+ * a table cell, or anything else. */
+type Place = 'item' | 'task' | 'cell' | 'block';
+
+const marked: Record<Place, WeakMap<RichNode, RichNode>> = { item: new WeakMap(), task: new WeakMap(), cell: new WeakMap(), block: new WeakMap() };
+const isNewline = (node: RichNode | undefined) => node?.type.name === 'hardbreak' && !node.attrs.croquillHtmlBreak;
+const isPlainText = (node: RichNode | undefined) => !!node?.isText && !node.marks.length;
+const isBlank = (node: RichNode) => isPlainText(node) && /^[ \t]*$/.test(node.text!);
+const hasEdges = (block: RichNode) => block.content.content.some(node => isPlainText(node) && /^[ \t]|[ \t]$/.test(node.text!));
+
+/** Text blocks of an opened file with spaces at an edge. Those spaces did come back from the file:
+ * the one before a soft break or a `\`, or a second one after a checkbox. */
+const reopened = new WeakSet<RichNode>(), known = new WeakSet<RichNode>();
+function rememberOpened(doc: RichNode): void {
+  if (known.has(doc)) return;
+  known.add(doc);
+  doc.descendants(node => {
+    if (node.isTextblock && !node.type.spec.code && hasEdges(node)) reopened.add(node);
+    return !node.isTextblock;
+  });
+}
+
+const rawMarks = (spaces: string, space = SPACE) => spaces.replace(/[ \t]/g, char => char === ' ' ? space : TAB);
+const referenceFirst = (spaces: string) => (spaces[0] === ' ' ? SPACE_REFERENCE : TAB_REFERENCE) + rawMarks(spaces.slice(1));
+
+function markText(block: RichNode, place: Place): RichNode {
+  if (!hasEdges(block)) return block;
+  const heading = block.type.name === 'heading', opened = reopened.has(block);
+  // In a cell every line break is a `<br />`, so the cell is one line.
+  const lines: { nodes: RichNode[]; end?: RichNode }[] = [{ nodes: [] }];
+  for (const node of block.content.content) {
+    if (place !== 'cell' && isNewline(node)) { lines.at(-1)!.end = node; lines.push({ nodes: [] }); }
+    else lines.at(-1)!.nodes.push(node);
+  }
+  // A line of nothing but spaces is an empty line.
+  for (const line of lines) if (line.nodes.every(isBlank)) line.nodes = [];
+  let last = lines.length - 1;
+  while (last > 0 && !lines[last].nodes.length) last--;
+  const content = lines.flatMap(({ nodes, end }, i) => {
+    const mark = (at: number, spell: (text: string) => string) => {
+      if (isPlainText(nodes[at])) nodes = nodes.map((node, i) => i === at ? block.type.schema.text(spell(node.text!)) : node);
+    };
+    if (nodes.length && !(opened && place === 'task')) mark(0, text => text.replace(/^[ \t]+/, spaces => {
+      if (place === 'cell') return rawMarks(spaces);
+      // Four spaces or a tab make a code block. More spaces after a list marker move the rest of
+      // the item out of it.
+      if (spaces.length > 3 || spaces.includes('\t') || place === 'item' && !i) return referenceFirst(spaces);
+      return rawMarks(spaces, heading || place === 'task' || i ? SPACE : LEAD);
+    }));
+    if (nodes.length && !(opened && i < last)) mark(nodes.length - 1, text => text.replace(/[ \t]+$/, spaces =>
+      // Two spaces in front of a line ending make a hard break.
+      i < last && end!.attrs.isInline && / {2}$/.test(spaces) ? rawMarks(spaces.slice(0, -1)) + SPACE_REFERENCE : rawMarks(spaces)));
+    return end ? [...nodes, end] : nodes;
+  });
+  const next = Fragment.fromArray(content);
+  return next.eq(block.content) ? block : block.copy(next);
+}
+
+function markBlock(node: RichNode, place: Place): RichNode {
+  if (node.isLeaf || node.type.spec.code) return node;
+  const cached = marked[place].get(node);
+  if (cached) return cached;
+  let result = node;
+  if (node.isTextblock) result = markText(node, place);
+  else {
+    const { name } = node.type;
+    let content = node.content;
+    node.forEach((child, _offset, i) => {
+      const next = markBlock(child, ['table_cell', 'table_header'].includes(name) ? 'cell' :
+        name !== 'list_item' || i ? 'block' : node.attrs.checked != null ? 'task' : node.childCount > 1 ? 'item' : 'block');
+      if (next !== child) content = content.replaceChild(i, next);
+    });
+    if (content !== node.content) result = node.copy(content);
+  }
+  marked[place].set(node, result);
+  return result;
+}
+
+/** The editor document with marks for the spaces at the edges of its lines. Paragraphs of spaces
+ * alone are empty. A block without such spaces stays the same object. `opened` is the document as
+ * it was read from the file. Null when the text itself contains the characters used as marks. */
+export function markEdgeSpaces(doc: RichNode, opened: RichNode | undefined): RichNode | null {
+  if (opened) rememberOpened(opened);
+  let content = doc.content;
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i);
+    if (!marked.block.has(child) && RESERVED.test(child.textContent + String(child.attrs.value ?? ''))) return null;
+    const next = markBlock(child, 'block');
+    if (next !== child) content = content.replaceChild(i, next);
+  }
+  return content === doc.content ? doc : doc.copy(content);
+}
+
+/** An undone step brings a document back with new nodes for the blocks it changed. They belong to the
+ * same draft as those of the equal document `from`, so they get the same marks. */
+export function adoptMarks(doc: RichNode, from: RichNode): void {
+  doc.forEach((child, _offset, i) => {
+    const same = from.child(i);
+    if (child !== same) marked.block.set(child, marked.block.get(same) ?? same);
+  });
+}
+
+const STAND_INS = new RegExp(`${STAND_IN}(\\d+)${STAND_IN}`, 'g');
+
+/** The paragraphs that take the place of blocks which cannot be read back, by editor node. They stay
+ * known as long as the node does, so a block that was not written right the last time is not
+ * checked against the editor later either, when only its neighbours change. */
+export class StandIns {
+  private readonly blocks = new WeakMap<RichNode, { paragraph: RichNode; id: string; source: string }>();
+  private readonly sources = new Map<string, string>();
+  private count = 0;
+
+  has(block: RichNode): boolean { return this.blocks.has(block); }
+
+  /** Let a paragraph stand for `block`, whose Markdown is `source`. Returns its text in the draft. */
+  add(block: RichNode, source: string): string {
+    const id = String(++this.count), text = STAND_IN + id + STAND_IN, { schema } = block.type;
+    this.blocks.set(block, { paragraph: schema.nodes.paragraph.create(null, schema.text(text)), id, source });
+    this.sources.set(id, source);
+    return text;
+  }
+
+  /** The document that belongs to the draft. */
+  apply(doc: RichNode): RichNode {
+    let content = doc.content;
+    for (let i = 0; i < doc.childCount; i++) {
+      const entry = this.blocks.get(doc.child(i));
+      if (!entry) continue;
+      this.sources.set(entry.id, entry.source);
+      content = content.replaceChild(i, entry.paragraph);
+    }
+    return content === doc.content ? doc : doc.copy(content);
+  }
+
+  /** The draft with the Markdown of the blocks themselves. */
+  expand(draft: string): string {
+    return draft.includes(STAND_IN) ? draft.replace(STAND_INS, (_text, id: string) => this.sources.get(id)!) : draft;
+  }
+
+  /** Forget the sources that none of the kept drafts uses. */
+  prune(drafts: string[]): void {
+    if (this.sources.size < 100) return;
+    const used = new Set(drafts.flatMap(draft => [...draft.matchAll(STAND_INS)].map(match => match[1])));
+    for (const id of this.sources.keys()) if (!used.has(id)) this.sources.delete(id);
+  }
+}
+
+const settled = new Map<string, string>();
+
+/** Spaces at the start of a paragraph stay spaces unless they would move it, e.g. into the list
+ * above it. `before` is the Markdown from the block above up to this one. */
+function settleLeads(before: string, block: string): string {
+  const key = before + LEAD + block, cached = settled.get(key);
+  if (cached !== undefined) return cached;
+  const runs = new RegExp(LEAD + '+', 'g');
+  const result = block.replace(runs, (run, at: number) => {
+    const rest = (from: number, to?: number) => writeSpaces(block.slice(from, to).replace(runs, ''));
+    const head = before + rest(0, at), tail = rest(at + run.length);
+    return hasEquivalentMarkdownBody(head + tail, head + ' '.repeat(run.length) + tail) ? run : SPACE_REFERENCE + run.slice(1);
+  });
+  if (settled.size > 50) settled.clear();
+  settled.set(key, result);
+  return result;
+}
+
+/** The text for the file. `blocks` gives the ranges of the top-level blocks in the draft. */
+export function publishDraft(draft: string, standIns: StandIns, blocks: () => readonly { from: number; to: number }[]): string {
+  if (!RESERVED.test(draft)) return draft;
+  const text = standIns.expand(draft);
+  if (!text.includes(LEAD)) return writeSpaces(text);
+  let result = '', done = 0, above = 0;
+  for (const { from, to } of blocks()) {
+    if (from === to) continue; // An empty paragraph.
+    const block = standIns.expand(draft.slice(from, to));
+    if (block.includes(LEAD)) {
+      result += standIns.expand(draft.slice(done, from)) + settleLeads(writeSpaces(standIns.expand(draft.slice(above, from))), block);
+      done = to;
+    }
+    above = from;
+  }
+  return writeSpaces(result + standIns.expand(draft.slice(done)));
+}

@@ -2,6 +2,7 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import { decodeEntity } from './character-references';
+import { unmarkSpaces } from './draft-marks';
 import { inlineHtmlRanges } from './inline-html-ranges';
 import type { InlineHtmlElement } from './html-sanitize';
 
@@ -375,14 +376,23 @@ const HTML_BLOCK = /^<(?:(?:script|pre|style|textarea)(?=[\s>]|$)|!--|\?|![A-Za-
  * Source text is written verbatim, so the one thing a line of it must never do is start
  * a different block when the file is read back. `line` is the whole physical line and
  * `value` its leading text; returns `value` with the minimum escape, or unchanged.
+ * Up to three spaces stay as they are in front of the text. Four of them or a tab would
+ * make a code block, so the first one becomes a character reference. Only a space and a
+ * tab count here: any other blank character is text to Markdown.
  */
 export function guardLineStart(value: string, line: string, firstLine: boolean): string {
+  const indent = /^[ \t\uFDD0-\uFDD4]*/.exec(value)![0];
+  if (/^(?: {4}|[ \t]*\t)/.test(indent)) return (value[0] === ' ' ? '&#x20;' : '&#x9;') + value.slice(1);
+  if (/^[\uFDD3\uFDD4]/.test(indent)) return value;
+  return indent + guardText(value.slice(indent.length), unmarkSpaces(line.slice(indent.length)), firstLine);
+}
+
+function guardText(value: string, line: string, firstLine: boolean): string {
   if (!value) return value;
-  if (/^[ \t]/.test(value)) return (value[0] === ' ' ? '&#x20;' : '&#x9;') + value.slice(1);
   const ordered = /^(\d{1,9})([.)])(?=[ \t]|$)/.exec(line);
   if (ordered && value.length > ordered[1].length) return ordered[1] + '\\' + value.slice(ordered[1].length);
   if (/^#{1,6}(?=[ \t]|$)/.test(line) || /^>/.test(line) || /^[-+*](?=[ \t]|$)/.test(line) ||
-      /^([-*_])[ \t]*(?:\1[ \t]*){2,}$/.test(line) || /^`{3,}[^`]*$/.test(line) || /^~{3,}/.test(line) || HTML_BLOCK.test(line)) return '\\' + value;
+      /^([-*_])[ \t]*(?:\1[ \t]*){2,}$/.test(line) || /^`{3,}[^`]*$/.test(line) || /^~{3,}/.test(line) || /^\${2,}[^$]*$/.test(line) || HTML_BLOCK.test(line)) return '\\' + value;
   if (firstLine && (/^\[(?:\\.|[^\]\\])+\]:/.test(line) || /^<(?:[A-Za-z][A-Za-z0-9-]*(?:(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?)|\/[A-Za-z][A-Za-z0-9-]*[ \t]*)>[ \t]*$/.test(line))) return '\\' + value;
   if (!firstLine && (/^(?:=+|-+)[ \t]*$/.test(line) || line.includes('|') && /^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(line))) return '\\' + value;
   return value;

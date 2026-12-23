@@ -1,5 +1,7 @@
 import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
 import type { RootContent } from 'mdast';
+import { unmarkSpaces } from './draft-marks';
+import type { StandIns } from './draft-source';
 import { isBareHtmlBreak, parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter, markdownNodeSignature } from './fidelity';
 import { caretParagraph, isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { hasPlainExtension } from './rendered-source';
@@ -56,7 +58,8 @@ function matchesType(node: RootContent, rich: RichNode): boolean {
   }
 }
 
-/** Offsets are UTF-16 source offsets, so slicing never transcodes BOM, CRLF or Unicode. */
+/** Offsets are UTF-16 source offsets, so slicing never transcodes BOM, CRLF or Unicode. `raw` is the
+ * writer's draft and `doc` the document that belongs to it (src/draft-source.ts). */
 export function indexMarkdown(raw: string, doc: RichNode): BlockIndex | null {
   const { prefix, body } = splitFrontmatter(raw), nodes = parseMarkdownAst(body).children;
   const protectedBlocks = preservedMarkdownBlocks(body);
@@ -87,18 +90,62 @@ export function indexMarkdown(raw: string, doc: RichNode): BlockIndex | null {
   return { ranges, metadata: !!prefix.replace('\uFEFF', ''), definitions: nodes.some(hasDefinitions), plainExtension: hasPlainExtension(raw), caret };
 }
 
-type Serialize = (before: RichNode, after: RichNode, old: string, origin: string, plainExtension: boolean) => string;
+export interface BlockWriter {
+  /** Markdown of the changed blocks that keeps the spelling of `old`, their present source. */
+  serialize(before: RichNode, after: RichNode, old: string, origin: string, plainExtension: boolean): string;
+  parse(source: string): RichNode;
+  /** Whether a block comes back from its own fresh Markdown. */
+  readsBack(block: RichNode): boolean;
+  standIns: StandIns;
+}
 const supported = new Set(['paragraph', 'heading', 'table', 'bullet_list', 'ordered_list', 'blockquote', 'croquill_alert', 'code_block', 'math_block']);
 
 function fragment(doc: RichNode, from: number, to: number): RichNode {
   return doc.copy(Fragment.fromArray(Array.from({ length: to - from }, (_, i) => doc.child(from + i))));
 }
 
-/** Only publish after the fragment and both separators survive Markdown parsing in context. */
+const trailingSpace = (text: string) => /[ \t\r\n]*$/.exec(text)![0];
+
+/** A protected block holds its own source, so an edit of it needs no writing. Its source can be
+ * unfinished while someone edits it, e.g. `<pre>` without its end tag. All blocks after it are then
+ * part of the same HTML to a parser, so a stand-in takes its place in the draft. */
+function editedProtectedBlock(index: BlockIndex, draft: string, after: RichNode, block: { old: RichNode; at: number }, writer: BlockWriter): string | null {
+  const { ranges } = index, { at } = block, range = ranges[at], next = ranges[at + 1], edited = after.child(at), { standIns } = writer;
+  const value = String(edited.attrs.value), body = value.slice(0, value.length - trailingSpace(value).length);
+  if (!body) return null;
+  const until = next ? next.from : draft.length, present = standIns.expand(draft.slice(range.from, range.to)) + draft.slice(range.to, until);
+  // The lines after the block belong to its value. They stay as they are now unless the edit changed them.
+  const tail = trailingSpace(trailingSpace(value) === trailingSpace(String(block.old.attrs.value)) ? present : value);
+  const left = Math.max(0, at - 1), right = Math.min(after.childCount, at + 2);
+  const reads = (text: string) => {
+    try {
+      return matchesRichDocument(writer.parse(draft.slice(ranges[left].from, range.from) + text + draft.slice(until, ranges[right - 1].to)),
+        fragment(standIns.apply(after), left, right));
+    } catch { return false; }
+  };
+  let text = body, gap = tail, blocked = true;
+  if (!reads(body + tail)) {
+    // Further blank lines would be empty paragraphs after a stand-in.
+    gap = new RegExp(`(?:(?:\\r\\n|\\r|\\n)[ \\t]*){0,${next && next.from < next.to ? 2 : 1}}$`).exec(tail)![0];
+    text = standIns.add(edited, body + tail.slice(0, tail.length - gap.length));
+    blocked = false;
+    if (!reads(text + gap)) return null;
+  }
+  const delta = text.length + gap.length - (until - range.from);
+  for (let i = at + 1; i < ranges.length; i++) { ranges[i].from += delta; ranges[i].to += delta; }
+  ranges[at] = { from: range.from, to: range.from + text.length, blocked, origin: range.origin };
+  return draft.slice(0, range.from) + text + gap + draft.slice(until);
+}
+
+/** Only publish after the fragment and both separators survive Markdown parsing in context.
+ * `raw` is the draft; the index moves along with the result. */
 export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, after: RichNode,
-  serialize: Serialize, parseRich: (source: string) => RichNode, options: PreserveOptions = {}): string | null {
-  const { ranges } = index;
+  writer: BlockWriter, options: PreserveOptions = {}): string | null {
+  const { ranges } = index, { standIns } = writer;
   let { first, oldEnd, newEnd } = changedBlocks(before, after);
+  if (oldEnd === first + 1 && newEnd === oldEnd && [before, after].every(doc => doc.child(first).type.name === 'croquill_raw_block')) {
+    return editedProtectedBlock(index, raw, after, { old: before.child(first), at: first }, writer);
+  }
   const onlyEmpty = (doc: RichNode, to: number) => {
     for (let i = first; i < to; i++) if (!isEmptyRichParagraph(doc.child(i))) return false;
     return true;
@@ -120,7 +167,7 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
     if (!supported.has(block.type.name) || !block.content.size && !isEmptyRichParagraph(block)) return null;
   }
   const start = ranges[first].from, end = ranges[oldEnd - 1].to;
-  const old = raw.slice(start, end);
+  const old = standIns.expand(raw.slice(start, end));
   // The full writer can restore original table/list spellings on subsequent edits.
   // A multi-block edit without a contiguous original slice uses that writer. Paragraphs have no
   // such spelling: their current source is all there is to keep.
@@ -130,24 +177,42 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   // Newly split or replaced blocks can lack an opening counterpart. For plain
   // prose none of the opening-source restorers apply to the new Markdown.
   if (origin === null && newDoc.content.content.every(block => isEmptyRichParagraph(block) || block.type.name === 'paragraph' &&
-      block.childCount === 1 && block.firstChild!.isText && /^[\p{L}\p{N} 。，！？、]+$/u.test(block.textContent))) origin = '';
+      block.childCount === 1 && block.firstChild!.isText && /^[\p{L}\p{N} \uFDD0-\uFDD4。，！？、]+$/u.test(block.textContent))) origin = '';
   if (origin === null || splitFrontmatter(old).prefix || splitFrontmatter(origin).prefix) return null;
   // Spaces on a blank line go away with the paragraph they stand for.
-  const written = serialize(oldDoc, newDoc, old.trim() ? old : '', origin, index.plainExtension);
+  let written = writer.serialize(oldDoc, newDoc, /[^ \t\r\n]/.test(old) ? old : '', origin, index.plainExtension);
+  const reads = () => {
+    if (parseMarkdownAst(written).children.length !== newDoc.childCount || preservedMarkdownBlocks(written).length) return false;
+    try { return matchesRichDocument(writer.parse(written), standIns.apply(newDoc)); } catch { return false; }
+  };
+  if (!reads()) {
+    // A block that its own fresh Markdown does not bring back either gets a stand-in. All others
+    // are still checked.
+    const parsed = parseMarkdownAst(written).children, whole = newDoc.childCount === 1;
+    if (!whole && parsed.length !== newDoc.childCount) return null;
+    let result = '', done = 0;
+    for (let i = 0; i < newDoc.childCount; i++) {
+      const block = newDoc.child(i);
+      if (!standIns.has(block) && writer.readsBack(block)) continue;
+      const from = whole ? 0 : parsed[i].position!.start.offset!;
+      const to = whole ? written.length - trailingSpace(written).length : parsed[i].position!.end.offset!;
+      result += written.slice(done, from) + standIns.add(block, written.slice(from, to));
+      done = to;
+    }
+    written = result + written.slice(done);
+    if (!done || !reads()) return null;
+  }
   const nodes = parseMarkdownAst(written).children;
-  if (nodes.length !== newDoc.childCount || nodes.some(hasDefinitions) || preservedMarkdownBlocks(written).length) return null;
+  if (nodes.some(hasDefinitions)) return null;
   // The writer appends a newline. Only replace the blocks themselves, never their surrounding whitespace.
   const writtenEnd = nodes.at(-1)?.position?.end.offset;
-  if (writtenEnd == null || nodes[0].position?.start.offset !== 0 || /\S/.test(written.slice(writtenEnd))) return null;
+  if (writtenEnd == null || nodes[0].position?.start.offset !== 0 || /[^ \t\r\n]/.test(written.slice(writtenEnd))) return null;
   const text = written.slice(0, writtenEnd);
   if ((first === 0 && /^(?:---|\+\+\+)(?:\s|$)/.test(text)) || (index.definitions && /\[/.test(old + text))) return null;
   const previousType = first > 0 && before.child(first - 1).type.name;
-  const firstText = newDoc.firstChild?.textContent || '';
+  const firstText = unmarkSpaces(newDoc.firstChild?.textContent || '');
   if ((previousType === 'table' && /^\s*\|/.test(firstText)) ||
       ((previousType === 'bullet_list' || previousType === 'ordered_list') && /^\s*[-+*]\s/.test(firstText))) return null;
-  let parsed: RichNode;
-  try { parsed = parseRich(text); } catch { return null; }
-  if (!matchesRichDocument(parsed, newDoc)) return null;
 
   // Include indentation before the first node and trailing spaces after the last.
   // Either can affect Markdown parsing at the edge of a verification window.
@@ -166,7 +231,7 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   if (index.definitions && /\[/.test(oldWindow + window)) return null;
   if (previous.some((node, i) => node.position!.start.offset !== ranges[left + i].from - windowStart ||
       node.position!.end.offset !== ranges[left + i].to - windowStart)) return null;
-  const delta = text.length - old.length;
+  const delta = text.length - (end - start);
   for (const [i, node] of current.entries()) {
     const changed = i >= first - left && i < newEnd - left;
     const other = changed ? nodes[i + left - first] : previous[i < first - left ? i : i + oldEnd - newEnd];

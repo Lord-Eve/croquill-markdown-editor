@@ -1,7 +1,11 @@
 import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
 import type { Ctx } from '@milkdown/kit/ctx';
+import { remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import { extendListItemSchemaForTask } from '@milkdown/kit/preset/gfm';
+import { Fragment } from '@milkdown/kit/prose/model';
+import { ITEM_START } from './draft-marks';
+import { isEmptyRichParagraph, marksEmptyParagraphs } from './empty-paragraph-writer';
 import { hasEquivalentMarkdownStructure } from './fidelity';
 
 interface ListNode {
@@ -12,8 +16,27 @@ interface ListNode {
   position?: { start: { offset?: number }; end: { offset?: number } };
 }
 
-/** Empty list items contain an editable paragraph, not an HTML placeholder. */
+const startsEmpty = (item: ListNode | undefined) => !item?.children?.length || item.children[0].type === 'croquillItemStart';
+
+/** Lines between two blocks around an empty paragraph at the start of a list item: none after it, and
+ * one above a list that starts with it, because an empty item cannot interrupt a paragraph. */
+function joinItemStart(left: ListNode, right: ListNode): number | undefined {
+  if (left.type === 'croquillItemStart') return 0;
+  if (right.type !== 'list' || !startsEmpty(right.children?.[0])) return undefined;
+  let last = left;
+  while (['blockquote', 'list', 'listItem'].includes(last.type) && last.children?.length) last = last.children.at(-1)!;
+  return last.type === 'paragraph' ? 1 : undefined;
+}
+
+/** Empty list items contain an editable paragraph, not an HTML placeholder. In front of a list, a
+ * quote or any other block that is not text, that paragraph is the line of the marker alone. Text
+ * after it, and a checkbox, need the `<br />` of the stock writer to come back. */
 export function configureEmptyListItems(ctx: Ctx): void {
+  ctx.update(remarkStringifyOptionsCtx, options => ({
+    ...options,
+    handlers: { ...options.handlers, croquillItemStart: () => marksEmptyParagraphs() ? ITEM_START : '' },
+    join: [...(options.join || []), (left, right) => joinItemStart(left as ListNode, right as ListNode)],
+  }));
   ctx.update(extendListItemSchemaForTask.key, previous => innerCtx => {
     const schema = previous(innerCtx);
     return {
@@ -22,9 +45,14 @@ export function configureEmptyListItems(ctx: Ctx): void {
       toMarkdown: {
         ...schema.toMarkdown,
         runner: (state, node) => {
-          if (node.childCount === 1 && node.firstChild?.type.name === 'paragraph' && !node.firstChild.content.size && node.attrs.checked == null) {
-            state.addNode('listItem', [], undefined, { spread: node.attrs.spread });
-          } else schema.toMarkdown.runner(state, node);
+          const { spread, checked } = node.attrs;
+          if (!isEmptyRichParagraph(node.firstChild) || checked != null || node.maybeChild(1)?.type.name === 'paragraph') {
+            schema.toMarkdown.runner(state, node);
+          } else if (node.childCount === 1) state.addNode('listItem', [], undefined, { spread });
+          else {
+            state.openNode('listItem', undefined, { spread }).addNode('croquillItemStart')
+              .next(Fragment.fromArray(node.content.content.slice(1))).closeNode();
+          }
         },
       },
     };

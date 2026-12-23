@@ -2,11 +2,12 @@ import type { Ctx } from '@milkdown/kit/ctx';
 import type { Root } from '@milkdown/kit/transformer';
 import { hardbreakFilterNodes, hardbreakSchema, headingSchema, paragraphSchema } from '@milkdown/kit/preset/commonmark';
 import { tableCellSchema, tableHeaderSchema } from '@milkdown/kit/preset/gfm';
+import { Fragment } from '@milkdown/kit/prose/model';
 import { TextSelection } from '@milkdown/kit/prose/state';
 import type { EditorView } from '@milkdown/kit/prose/view';
 import { isBareHtmlBreak } from './fidelity';
 import { EMPTY_PARAGRAPH_MARK } from './empty-paragraphs';
-import { marksEmptyParagraphs } from './empty-paragraph-writer';
+import { isEmptyRichParagraph, marksEmptyParagraphs } from './empty-paragraph-writer';
 
 interface BreakTreeNode {
   type: string;
@@ -81,7 +82,6 @@ export function configureHtmlBreaks(ctx: Ctx): void {
         runner: (state, node) => {
           const raw = String(node.attrs.croquillHtmlBreak || '');
           if (isBareHtmlBreak(raw)) state.addNode('html', undefined, raw);
-          else if (!node.attrs.isInline && state.top()?.type === 'tableCell') state.addNode('html', undefined, '<br />');
           else schema.toMarkdown.runner(state, node);
         },
       },
@@ -98,7 +98,11 @@ export function configureHtmlBreaks(ctx: Ctx): void {
         runner: (state, node) => {
           // An empty paragraph is a blank line. In list items, footnotes and table cells, where a
           // blank line does not come back as a paragraph, the stock writer puts `<br />`.
-          if (!node.content.size && ['root', 'blockquote', 'croquillAlert'].includes(String(state.top()?.type))) {
+          if (isEmptyRichParagraph(node)) {
+            if (!['root', 'blockquote', 'croquillAlert'].includes(String(state.top()?.type))) {
+              schema.toMarkdown.runner(state, node.copy(Fragment.empty));
+              return;
+            }
             state.openNode('paragraph');
             if (marksEmptyParagraphs()) state.addNode('html', undefined, EMPTY_PARAGRAPH_MARK);
             state.closeNode();
@@ -129,7 +133,8 @@ export function configureHtmlBreaks(ctx: Ctx): void {
     };
   });
   // A cell's inline content is serialized directly. Keep trailing breaks as
-  // well, including a newly inserted Shift+Enter at the end of the cell.
+  // well, including a newly inserted Shift+Enter at the end of the cell. A row is
+  // one line of source, so every line break in it needs a tag, wherever it came from.
   for (const cell of [tableCellSchema, tableHeaderSchema]) {
     ctx.update(cell.key, previous => innerCtx => {
       const schema = previous(innerCtx);
@@ -140,7 +145,9 @@ export function configureHtmlBreaks(ctx: Ctx): void {
           runner: (state, node) => {
             const paragraph = node.firstChild;
             if (node.childCount === 1 && paragraph?.type.name === 'paragraph') {
-              state.openNode('tableCell').next(paragraph.content).closeNode();
+              state.openNode('tableCell').next(Fragment.fromArray(paragraph.content.content.map(child =>
+                child.type.name === 'hardbreak' && !isBareHtmlBreak(String(child.attrs.croquillHtmlBreak || ''))
+                  ? child.type.create({ ...child.attrs, isInline: false, croquillHtmlBreak: '<br />' }, null, child.marks) : child))).closeNode();
             } else schema.toMarkdown.runner(state, node);
           },
         },
