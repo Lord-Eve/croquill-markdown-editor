@@ -60,7 +60,7 @@ function semanticTree(value: unknown, source: string, emptyTags = false): unknow
   if (node.type === 'inlineMath') {
     const positions = node.position as { start: { offset: number }; end: { offset: number } } | undefined;
     if (positions && source[positions.start.offset + 1] !== '$') {
-      const raw = source.slice(positions.start.offset, positions.end.offset);
+      const raw = source.slice(positions.start.offset, positions.end.offset).replace(/\r\n?/g, '\n');
       if (/^\$\s/.test(raw) || /\s\$$/.test(raw) || /\d/.test(source[positions.end.offset] || '')) return { type: 'text', value: raw };
     }
   }

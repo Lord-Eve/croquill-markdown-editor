@@ -1,10 +1,11 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { isEmptyRichParagraph, lastContentIndex, takesCaretParagraph } from './empty-paragraph-writer';
-import { escapeCellPipes, guardHeadingEnd, guardLineStart } from './inline-source';
+import { escapeCellPipes, guardHeadingEnd, guardLineStart, joinsMarker } from './inline-source';
 
-/** What a list item shows in front of its text is only its place in the list around it. An undone or
- * moved item can still have the values of another place. */
-const itemPlace = (a: RichNode) => a.type.name === 'list_item' ? { label: a.attrs.label, listType: a.attrs.listType } : {};
+/** What a list item shows in front of its text is only its place in the list around it, and the ID of
+ * a heading comes from its text. Undone or moved nodes can still have other values. */
+const derived = (a: RichNode) => a.type.name === 'list_item' ? { label: a.attrs.label, listType: a.attrs.listType } :
+  a.type.name === 'heading' ? { id: a.attrs.id } : {};
 
 /** Splitting a list item inherits spread:true on a newly 1-paragraph item while remark parses spread:false. */
 const LISTS = new Set(['list_item', 'bullet_list', 'ordered_list']);
@@ -13,13 +14,13 @@ function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   const { name } = a.type;
   if (name === 'heading') return a.attrs.level === b.attrs.level;
   if (name === 'footnote_definition') return a.attrs.label === b.attrs.label;
-  return LISTS.has(name) ? a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...itemPlace(a) }, b.marks) : a.sameMarkup(b);
+  return LISTS.has(name) ? a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...derived(a) }, b.marks) : a.sameMarkup(b);
 }
 
-/** The same document, apart from the numbers shown in front of list items. */
+/** The same document, apart from the numbers shown in front of list items and the IDs of headings. */
 export function sameDocument(a: RichNode, b: RichNode): boolean {
   if (a === b) return true;
-  if (a.isText || a.childCount !== b.childCount || !a.hasMarkup(b.type, { ...b.attrs, ...itemPlace(a) }, b.marks)) return a.eq(b);
+  if (a.isText || a.childCount !== b.childCount || !a.hasMarkup(b.type, { ...b.attrs, ...derived(a) }, b.marks)) return a.eq(b);
   for (let i = 0; i < a.childCount; i++) if (!sameDocument(a.child(i), b.child(i))) return false;
   return true;
 }
@@ -41,42 +42,65 @@ function writtenBreak(parsed: RichNode, edited: RichNode): boolean {
 // Only spaces and tabs (or what the writer puts in their place). Other blank characters are text.
 const EDGE = '(?:[ \\t\\uFDD0-\\uFDD4]|&#x20;|&#x9;)+', LINE_START = new RegExp('^' + EDGE), LINE_END = new RegExp(EDGE + '$');
 
-/** The content of a text block without the spaces at the edges of its lines, which Markdown drops. */
-function edgeless(block: RichNode): RichNode[] {
-  const nodes = block.content.content, result: RichNode[] = [];
-  nodes.forEach((node, i) => {
-    if (!node.isText || node.marks.length) { result.push(node); return; }
+/** The content of a text block without the spaces at the edges of its lines, which Markdown drops.
+ * `full` is the text of the same nodes with them, and `x` for anything that is not plain text. */
+function edgeless(block: RichNode): { nodes: RichNode[]; full: string[] } {
+  const all = block.content.content, nodes: RichNode[] = [], full: string[] = [];
+  all.forEach((node, i) => {
+    if (!node.isText || node.marks.length) { nodes.push(node); full.push('x'); return; }
     let text = node.text!;
-    if (!i || isBreak(nodes[i - 1])) text = text.replace(LINE_START, '');
-    if (i === nodes.length - 1 || isBreak(nodes[i + 1])) text = text.replace(LINE_END, '');
-    if (text) result.push(text === node.text ? node : node.type.schema.text(text));
+    if (!i || isBreak(all[i - 1])) text = text.replace(LINE_START, '');
+    if (i === all.length - 1 || isBreak(all[i + 1])) text = text.replace(LINE_END, '');
+    if (!text) return;
+    nodes.push(text === node.text ? node : node.type.schema.text(text));
+    full.push(node.text!);
   });
-  return result;
+  return { nodes, full };
 }
 
-/** Text as the writer has to spell it here: with a backslash in front of what would start another
- * block, end the table cell or close the heading. */
-function writtenText(nodes: readonly RichNode[], at: number, block: RichNode, inCell: boolean): string {
+/** Text `at` of an edited block as the writer has to spell it: with a backslash in front of what would
+ * start another block, end the table cell or close the heading. `parsed` tells where the lines are. */
+function writtenText(parsed: readonly RichNode[], { nodes, full }: ReturnType<typeof edgeless>, at: number, block: RichNode, inCell: boolean): string {
   const text = nodes[at].text!;
   if (inCell) return escapeCellPipes(text);
-  if (block.type.name === 'heading') return at === nodes.length - 1 ? guardHeadingEnd(text) : text;
-  if (at && !isNewline(nodes[at - 1])) return text;
-  let line = '';
-  for (let i = at; i < nodes.length && !isNewline(nodes[i]); i++) line += nodes[i].isText ? nodes[i].text : 'x';
-  return guardLineStart(text, line, !nodes.slice(0, at).some(isNewline));
+  // A heading of one line has a `#` in front of it. One with more lines has an underline instead.
+  if (block.type.name === 'heading' && !parsed.some(isNewline)) return at === nodes.length - 1 ? guardHeadingEnd(text) : text;
+  if (at && !isNewline(parsed[at - 1])) return text;
+  let line = full[at];
+  for (let i = at + 1; i < nodes.length && !isNewline(parsed[i]); i++) line += full[i];
+  const [indent] = LINE_START.exec(line) ?? [''], written = guardLineStart(indent + text, line, !parsed.slice(0, at).some(isNewline));
+  // Behind a character reference in place of the first space nothing can start a block.
+  return written.startsWith(indent) ? written.slice(indent.length) : text;
 }
 
 function sameText(parsed: RichNode, edited: RichNode, inCell: boolean): boolean {
-  const left = edgeless(parsed), right = edgeless(edited);
-  return left.length === right.length && left.every((node, i) => {
-    const other = right[i];
-    return node.eq(other) || writtenBreak(node, other) ||
-      node.isText && other.isText && node.sameMarkup(other) && node.text === writtenText(right, i, edited, inCell);
+  const left = edgeless(parsed).nodes, right = edgeless(edited);
+  return left.length === right.nodes.length && left.every((node, i) => {
+    const other = right.nodes[i];
+    // In the draft the spaces in front of a text are marks. They hide from the parser what that text
+    // would start in the file, so there it has to be spelled as the writer does it.
+    const hidden = other.isText && LINE_START.test(right.full[i]) && !LINE_START.test(other.text!);
+    if (!hidden && node.eq(other) || writtenBreak(node, other)) return true;
+    return node.isText && other.isText && node.sameMarkup(other) && (node.text === writtenText(left, right, i, edited, inCell) ||
+      !i && !inCell && node.text === '\\' + other.text && joinsMarker(other.text!));
   });
 }
 
+const indentedBlocks = new WeakMap<RichNode, boolean>();
+/** Whether a line in this block has spaces in front. */
+function hasIndent(node: RichNode): boolean {
+  let result = indentedBlocks.get(node);
+  if (result === undefined) {
+    const nodes = node.content.content;
+    result = !node.isTextblock ? nodes.some(hasIndent) : !node.type.spec.code && nodes.some((child, i) =>
+      child.isText && !child.marks.length && (!i || isBreak(nodes[i - 1])) && LINE_START.test(child.text!));
+    indentedBlocks.set(node, result);
+  }
+  return result;
+}
+
 function sameBlock(a: RichNode, b: RichNode, inCell = false): boolean {
-  if (a.eq(b)) return true;
+  if (a.eq(b) && !hasIndent(b)) return true;
   // An empty paragraph that a blank line cannot keep is written as `<br />`, which
   // `parseHtmlBreaks` reparses as a bare-break paragraph.
   if (a.type.name === 'paragraph' && isEmptyRichParagraph(b) && (isEmptyRichParagraph(a) ||

@@ -44,11 +44,12 @@ describe('untouched source through the real app', () => {
           if (node.isTextblock) {
             let text = '';
             node.forEach((child: any) => {
-              text += child.isText ? child.text : child.type.name !== 'hardbreak' ? JSON.stringify([child.type.name, child.attrs]) :
+              text += child.isText ? child.text.replaceAll('\r\n', '\n') : child.type.name !== 'hardbreak' ? JSON.stringify([child.type.name, child.attrs]) :
                 cell || !child.attrs.croquillHtmlBreak ? '\n' : child.attrs.croquillHtmlBreak;
             });
             const lines = text.replaceAll('&#x20;', ' ').split('\n').map(line => line.replace(/^[ \t]+|[ \t]+$/g, ''))
-              .map(line => unguard ? line.replace(/^\\(?=[-#>*+<=`~$|[_])/, '').replace(/^(\d+)\\(?=[.)])/, '$1') : line);
+              .map(line => unguard ? line.replace(/^\\(?=[-#>*+<=`~$|[_])/, '').replace(/^(\d+)\\(?=[.)])/, '$1') : line)
+              .map(line => unguard && name === 'heading' ? line.replace(/\\(?=#+$)/, '') : line);
             // Where a blank line cannot stand for an empty paragraph, a line with a break does.
             return [name, attrs.level ?? '', lines.join('\n') === '<br />' ? '' : lines.join('\n')];
           }
@@ -175,6 +176,9 @@ describe('untouched source through the real app', () => {
       ['甲\n', { before: '甲' }, [' ', '#', ' '], ' \\# 甲\n', '乙', ' \\# 乙甲\n'],
       // Spaces the file already had after a paragraph are not in the editor. They stay.
       ['甲  \n\n乙\n', { after: '甲' }, [], '', '丙', '甲丙  \n\n乙\n'],
+      // Typed and deleted again, a space leaves nothing behind and the other lines alone.
+      ['甲  \n乙\n', { after: '乙' }, [' ', 'Backspace'], '甲  \n乙\n', '丙', '甲  \n乙丙\n'],
+      ['>甲  \n>乙\n', { before: '乙' }, [' ', 'Backspace'], '>甲  \n>乙\n', '丙', '>甲  \n>丙乙\n'],
     ],
     // List items that start with an empty paragraph.
     C: [
@@ -203,6 +207,63 @@ describe('untouched source through the real app', () => {
         '己', '|a|b|\n|:-|-:|\n|一|二己丙<br />丁<br />戊|\n'],
       ['> | a |\n> | - |\n> | 一 |\n>\n> 丙\n> 丁\n', { before: '丙' }, ['Backspace'], '> | a |\n> | - |\n> | 一丙<br />丁 |\n',
         '戊', '> | a |\n> | - |\n> | 一戊丙<br />丁 |\n'],
+    ],
+    // What the edited block now is depends on its neighbours, or the other way round.
+    'next to others': [
+      // Without a blank line below it, a heading or a list item could not become a paragraph.
+      ['# 甲\n乙\n', { before: '甲' }, ['Backspace'], '甲\n\n乙\n', '丙', '丙甲\n\n乙\n'],
+      ['甲\n# 乙\n丙\n', { before: '乙' }, ['Backspace'], '甲\n\n乙\n\n丙\n', '丁', '甲\n\n丁乙\n\n丙\n'],
+      ['甲\n* 乙\n* 丙\n', { before: '乙' }, ['Backspace'], '甲\n\n乙\n\n* 丙\n', '丁', '甲\n\n丁乙\n\n* 丙\n'],
+      ['甲\n> 乙\n', { before: '乙' }, ['Backspace'], '甲\n\n乙\n', '丁', '甲\n\n丁乙\n'],
+      ['> 甲\n> # 乙\n> 丙\n', { before: '乙' }, ['Backspace'], '> 甲\n>\n> 乙\n>\n> 丙\n', '丁', '> 甲\n>\n> 丁乙\n>\n> 丙\n'],
+      ['- 甲\n  # 乙\n  丙\n', { before: '乙' }, ['Backspace'], '- 甲\n\n  乙\n\n  丙\n', '丁', '- 甲\n\n  丁乙\n\n  丙\n'],
+      ['# 甲\n乙\n', { after: '甲' }, ['Enter', '丙'], '# 甲\n\n丙\n\n乙\n', '丁', '# 甲\n\n丙丁\n\n乙\n'],
+      ['# 甲\n乙\n', { after: '甲' }, ['字'], '# 甲字\n乙\n', '丁', '# 甲字丁\n乙\n'],
+      // An indented block stays as it is below a new list, and stays out of it.
+      ['甲\n\n    码\n', { before: '甲' }, ['-', ' '], '-    甲\n\n    码\n', '丙', '-    丙甲\n\n    码\n'],
+      ['甲\n\n    码\n', { before: '甲' }, ['1', '.', ' '], '1.   甲\n\n    码\n', '丙', '1.   丙甲\n\n    码\n'],
+      ['甲\n\n  乙\n', { before: '甲' }, ['-', ' '], '-  甲\n\n  乙\n', '丁', '-  丁甲\n\n  乙\n'],
+      // Right below indented code an empty item would be read as text.
+      ['    码\n\n* 甲\n', { before: '甲' }, ['Enter'], '    码\n\n* <br />\n* 甲\n', '丙', '    码\n\n* <br />\n* 丙甲\n'],
+      ['    码\n\n> * 甲\n', { before: '甲' }, ['Enter'], '    码\n\n> * <br />\n> * 甲\n', '丙', '    码\n\n> * <br />\n> * 丙甲\n'],
+      // Two spaces would make the paragraph part of the list.
+      ['- 甲\n\n乙\n', { before: '乙' }, [' ', ' '], '- 甲\n\n&#x20; 乙\n', '丁', '- 甲\n\n&#x20; 丁乙\n'],
+      // Two lists with the same marker would become one.
+      ['* 甲\n\n乙\n\n* 丙\n', { after: '乙' }, ['Backspace', 'Backspace'], '- 甲\n\n* 丙\n', '丁', '- 甲丁\n\n* 丙\n'],
+      ['甲\n\n\n\n\n\n- 乙\n', { empty: 0 }, ['-', 'Enter'], '甲\n\n-\n\n<br />\n\n- 乙\n', '丁', '甲\n\n- 丁\n\n<br />\n\n- 乙\n'],
+      ['甲\n\n\n\n\n\n* 乙\n', { empty: 0 }, ['-', 'Enter'], '甲\n\n-\n\n\n\n* 乙\n', '丁', '甲\n\n- 丁\n\n\n\n* 乙\n'],
+      ['> [!NOTE]\n> - 甲\n', { before: '甲' }, ['Enter'], '> [!NOTE]\n>\n> - \n> - 甲\n', '丙', '> [!NOTE]\n>\n> - \n> - 丙甲\n'],
+      ['- | a |\n  | - |\n  | 1 |\n', { after: '1' }, ['Enter'], '- | a |\n  | - |\n  | 1 |\n\n  <br />\n', '丙', '- | a |\n  | - |\n  | 1 |\n\n  丙\n'],
+      ['-   甲\n    - 乙\n    - 丙\n', { before: '丙' }, ['Tab'], '-   甲\n    - 乙\n      - 丙\n', '丁', '-   甲\n    - 乙\n      - 丁丙\n'],
+      // The next heading only gets another ID. The spaces after the paragraph above are not on screen.
+      ['# 同\n\n同\n--\n', { after: '同' }, ['甲'], '# 同甲\n\n同\n--\n', '丁', '# 同甲丁\n\n同\n--\n'],
+      ['甲  \n\n乙\n\n丙\n', { after: '乙' }, ['Enter'], '甲  \n\n乙\n\n\n\n丙\n', '丁', '甲  \n\n乙\n\n丁\n\n丙\n'],
+      // The space in front of the paragraph is not part of the protected block above it.
+      ['1. 甲\n\n   乙\n[TOC]\n\n 丙\n-   丁\n', { before: '丙' }, ['Enter'], '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 丙\n-   丁\n', '戊', '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 戊丙\n-   丁\n'],
+    ],
+    // Characters in the edited block itself.
+    text: [
+      // These edits do not change the syntax tree.
+      ['[甲](http://a.b)\n', { after: 'a.b' }, [' '], '[甲](http://a.b )\n', 'c', '[甲](http://a.b c)\n'],
+      ['> [!NOTE]\n>甲  \n>乙 [丙](http://a.b)\n>\n>* 丁\n', { after: 'a.b' }, [' '], '> [!NOTE]\n>甲  \n>乙 [丙](http://a.b )\n>\n>* 丁\n', 'c', '> [!NOTE]\n>甲  \n>乙 [丙](http://a.b c)\n>\n>* 丁\n'],
+      ['|==甲==|[乙](http://a.b)|\n|-|-|\n|丙|丁|\n', { after: 'a.b' }, [' '], '|==甲==|[乙](http://a.b )|\n|-|-|\n|丙|丁|\n', 'c', '|==甲==|[乙](http://a.b c)|\n|-|-|\n|丙|丁|\n'],
+      ['甲  \n\\*乙\n', { after: '\\' }, ['Backspace'], '甲  \n*乙\n', '丙', '甲  \n丙*乙\n'],
+      ['# 甲\n', { after: '甲' }, [' ', '#'], '# 甲 \\#\n', '丙', '# 甲 #丙\n'],
+      // The lines of a heading with an underline could start another block, too.
+      ['甲  \n乙\n==\n', { before: '甲' }, ['>'], '\\>甲  \n乙\n==\n', '丙', '\\>丙甲  \n乙\n==\n'],
+      ['甲  \n乙\n==\n', { before: '乙' }, ['#', ' '], '甲  \n\\# 乙\n==\n', '丙', '甲  \n\\# 丙乙\n==\n'],
+      ['甲 乙\n--\n', { before: '甲' }, ['Delete', ' ', '-'], '##  - 乙\n', '丙', '##  -丙 乙\n'],
+      // With a tag in the document an edit is first tried right in its old source.
+      ['甲 <kbd>K</kbd>\n\n乙\n', { before: '乙' }, [' ', '#', ' '], '甲 <kbd>K</kbd>\n\n \\# 乙\n', '丙', '甲 <kbd>K</kbd>\n\n \\# 丙乙\n'],
+      ['> [!NOTE]\n> 甲<br>乙\n>\n> 丙 丁\n', { before: '丙' }, ['Delete', ' ', '-'], '> [!NOTE]\n> 甲<br>乙\n>\n>  \\- 丁\n', '戊', '> [!NOTE]\n> 甲<br>乙\n>\n>  -戊 丁\n'],
+      // Two dashes make a line with the marker in front of them.
+      ['- 甲\n- 乙\n', { after: '甲' }, ['Enter', '-', '-'], '- 甲\n- \\--\n- 乙\n', '丙', '- 甲\n- --丙\n- 乙\n'],
+      ['1. 甲\n\n1) [ ] 乙\n2) [x] 丙\n', { after: '乙' }, ['Enter'], '1. 甲\n\n1) [ ] 乙\n2) [ ] <br />\n3) [x] 丙\n', '丁', '1. 甲\n\n1) [ ] 乙\n2) [ ] 丁\n3) [x] 丙\n'],
+      ['甲\n', { before: '甲' }, ['$', '$'], '\\$$甲\n', '丙', '\\$$丙甲\n'],
+      ['甲\n', { after: '甲' }, ['\u00a0'], '甲\u00a0\n', '丁', '甲\u00a0丁\n'],
+      [' 甲\n乙\n--\n', { before: '甲' }, ['-', 'Enter'], '- 甲\n  乙\n  -\n', '丁', '- 丁甲\n  乙\n  -\n'],
+      ['* 甲 乙\r\n  $丙 丁\r\n', { after: '甲' }, ['$'], '* 甲$ 乙\r\n  $丙 丁\r\n', '戊', '* 甲$戊 乙\r\n  $丙 丁\r\n'],
+      ['![甲](a.png)\r\n乙\r\n==\r\n', { before: '乙' }, ['#'], '![甲](a.png)\r\n#乙\r\n==\r\n', '丁', '![甲](a.png)\r\n#丁乙\r\n==\r\n'],
     ],
   };
   const rows = Object.entries(tables).flatMap(([table, list]) => list.map(row => [table, ...row] as const));
@@ -316,6 +377,29 @@ describe('untouched source through the real app', () => {
     expect((await app.state()).text).toBe(between(expected));
   }), 30000);
 
+  // Without its end tag the block goes on to the end of the file for a parser.
+  it.concurrent.each([
+    ['<pre>\n甲\n</pre>\n', '</pre>'],
+    ['<div>\n<!-- 甲 -->\n乙</div>\n', '-->'],
+  ])('keeps the rest while the end tag of a protected block is missing: %j', (original, tag) => withApp(async app => {
+    const source = between(original), { page } = app;
+    await app.open(source);
+    await page.locator('.croquill-html-preview').first().click();
+    await page.evaluate(tag => {
+      const box = document.querySelector('.croquill-html-source:not([hidden])') as HTMLTextAreaElement, at = box.value.indexOf(tag);
+      box.setSelectionRange(at, at + tag.length);
+    }, tag);
+    await page.keyboard.press('Backspace');
+    expect((await app.state()).text).toBe(source.replace(tag, ''));
+    await page.keyboard.press('Escape');
+    // Another block is edited while the tag is still missing.
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(source.replace(tag, '').replace('尾', '尾字'));
+    for (let step = 0; step < 2; step++) await app.undo();
+    expect(await app.text()).toBe(source);
+  }), 30000);
+
   it('finds the opened text again when an undone list shows other numbers', () => withApp(async app => {
     const original = '+ 单项\n\n1) 一\n2) 二\n', { keyboard } = app.page;
     await app.open(original);
@@ -324,6 +408,47 @@ describe('untouched source through the real app', () => {
     await keyboard.press('Enter');
     await keyboard.insertText('文');
     await app.idle();
+    expect((await app.undo()).text).toBe(original);
+  }), 30000);
+
+  // Section 4 E 1, when the document is not the opened one any more.
+  it.concurrent.each([
+    ['甲  \n乙\n', { after: '甲' }, 'Delete', '甲乙\n'],
+    ['>甲  \n>乙\n', { before: '乙' }, 'Backspace', '>甲乙\n'],
+    ['> 甲  \n> 乙\n>\n>* 丙\n', { before: '甲' }, 'Delete', '> \\\n> 乙\n>\n>* 丙\n'],
+  ] as [string, Place, string, string][])('puts line breaks back as they were after another edit: %j at %j with %s', (original, where, key, edited) => withApp(async app => {
+    await app.open(between(original));
+    await app.place({ after: '尾' });
+    await app.press('字');
+    const { text } = await app.state();
+    await app.place(where);
+    await app.press(key);
+    expect((await app.state()).text).toBe(between(edited).replace('尾', '尾字'));
+    expect((await app.undo()).text).toBe(text);
+  }), 30000);
+
+  // Splitting a list whose items came from an ordered one used to write list item attributes to the
+  // first block of the document.
+  it.concurrent.each(['<div align="center">块</div>\n', '### 题\n', '~~~js\n码\n~~~\n'])('keeps the first block when a joined list is split again: %j', first => withApp(async app => {
+    await app.open(first + '\n* 甲\n\n1. 乙\n2. 丙\n3. 丁\n');
+    await app.place({ after: '乙' });
+    for (const key of ['Backspace', 'Backspace']) { await app.press(key); await app.idle(); }
+    expect(await app.text()).toBe(first + '\n* 甲\n* \n* 丙\n* 丁\n');
+    await app.place({ after: '丙' });
+    for (const key of ['Enter', 'Enter']) { await app.press(key); await app.idle(); }
+    expect(await app.text()).toBe(first + '\n* 甲\n* \n* 丙\n\n\n\n1. 丁\n');
+    await app.reopens(await app.text());
+  }), 30000);
+
+  it('finds the opened text again when an undone heading has another ID', () => withApp(async app => {
+    const original = '首\n\n![图](a.png)\n--\n\n尾\n';
+    await app.open(original);
+    await app.page.evaluate(() => {
+      const h = (window as any).fileApp;
+      h.surface.richView().state.doc.descendants((node: any, pos: number) => { if (node.type.name === 'heading') h.select(pos + 1); });
+    });
+    await app.press('字');
+    expect((await app.state()).text).toBe(original.replace('![', '字!['));
     expect((await app.undo()).text).toBe(original);
   }), 30000);
 

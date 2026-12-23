@@ -1,5 +1,6 @@
 import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
+import { sameSource } from './same-source';
 
 interface SourceNode {
   type: string;
@@ -68,7 +69,7 @@ function patchTable(original: string, before: SourceNode, serialized: string, af
     const left = before.children[row].children, right = after.children[row].children;
     if (!left || !right || left.length !== right.length) return null;
     for (let column = 0; column < left.length; column++) {
-      if (JSON.stringify(semantic(left[column])) === JSON.stringify(semantic(right[column]))) continue;
+      if (JSON.stringify(semantic(left[column])) === JSON.stringify(semantic(right[column])) && sameSource(left[column], right[column], original, serialized)) continue;
       const oldRange = contentRange(left[column], original), newRange = contentRange(right[column], serialized);
       if (!oldRange || !newRange) return null;
       changes.push({ ...oldRange, text: serialized.slice(newRange.from, newRange.to) });

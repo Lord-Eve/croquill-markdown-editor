@@ -1,12 +1,16 @@
+import { unified } from 'unified';
+import remarkGfm from 'remark-gfm';
 import { separatorEnd } from './empty-paragraphs';
 import { parseMarkdownAst } from './markdown-ast';
 import type { Ctx } from '@milkdown/kit/ctx';
+import type { Handle } from 'mdast-util-to-markdown';
 import { remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import { extendListItemSchemaForTask } from '@milkdown/kit/preset/gfm';
 import { Fragment } from '@milkdown/kit/prose/model';
 import { ITEM_START } from './draft-marks';
 import { isEmptyRichParagraph, marksEmptyParagraphs } from './empty-paragraph-writer';
 import { hasEquivalentMarkdownStructure } from './fidelity';
+import { sameSource } from './same-source';
 
 interface ListNode {
   type: string;
@@ -34,13 +38,32 @@ function joinItemBlocks(left: ListNode, right: ListNode, parent: ListNode): numb
   return last.type === 'paragraph' ? 1 : undefined;
 }
 
+type ItemHandle = (node: ListNode, parent: unknown, state: unknown, info: unknown) => string;
+interface WriterExtension { handlers?: { listItem?: ItemHandle }; extensions?: WriterExtension[] }
+const itemHandle = (extensions: WriterExtension[] = []): ItemHandle | undefined => {
+  for (const { handlers, extensions: nested } of extensions) {
+    const found = handlers?.listItem ?? itemHandle(nested);
+    if (found) return found;
+  }
+  return undefined;
+};
+const writeTaskItem = itemHandle((unified().use(remarkGfm).freeze().data() as { toMarkdownExtensions?: WriterExtension[] }).toMarkdownExtensions)!;
+
+/** The stock writer has a checkbox behind `-` and `1.` only. The second of two ordered lists next to
+ * each other gets `1)`, and its checkboxes were gone. */
+const writeItem: ItemHandle = (node, parent, state, info) => {
+  const text = writeTaskItem(node, parent, state, info);
+  return typeof node.checked !== 'boolean' || node.children?.[0]?.type !== 'paragraph' ? text :
+    text.replace(/^\d+\)(?:[\r\n]| {1,3})/, marker => `${marker}[${node.checked ? 'x' : ' '}] `);
+};
+
 /** Empty list items contain an editable paragraph, not an HTML placeholder. In front of a list, a
  * quote or any other block that is not text, that paragraph is the line of the marker alone. Text
  * after it, and a checkbox, need the `<br />` of the stock writer to come back. */
 export function configureEmptyListItems(ctx: Ctx): void {
   ctx.update(remarkStringifyOptionsCtx, options => ({
     ...options,
-    handlers: { ...options.handlers, croquillItemStart: () => marksEmptyParagraphs() ? ITEM_START : '' },
+    handlers: { ...options.handlers, listItem: writeItem as Handle, croquillItemStart: () => marksEmptyParagraphs() ? ITEM_START : '' },
     join: [...(options.join || []), (left, right, parent) => joinItemBlocks(left as ListNode, right as ListNode, parent as ListNode)],
   }));
   ctx.update(extendListItemSchemaForTask.key, previous => innerCtx => {
@@ -99,7 +122,7 @@ export function preserveEmptyListSource(original: string, serialized: string): s
     if (left.context !== right.context || left.node.ordered !== right.node.ordered || left.node.start !== right.node.start || left.node.children?.length !== right.node.children?.length) continue;
     const a = left.node.position, b = right.node.position;
     if (b?.start.offset != null && changes.some(change => b.start.offset! >= change.from && b.end.offset! <= change.to)) continue;
-    if (hasEmptyItem(left.node) && JSON.stringify(semantic(left.node)) === JSON.stringify(semantic(right.node)) &&
+    if (hasEmptyItem(left.node) && JSON.stringify(semantic(left.node)) === JSON.stringify(semantic(right.node)) && sameSource(left.node, right.node, original, serialized) &&
         a?.start.offset != null && a.end.offset != null && b?.start.offset != null && b.end.offset != null) {
       changes.push({ from: b.start.offset, to: separatorEnd(serialized, b.end.offset, serializedTree),
         text: original.slice(a.start.offset, separatorEnd(original, a.end.offset, originalTree)) });

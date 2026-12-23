@@ -128,8 +128,11 @@ export class StandIns {
 
   has(block: RichNode): boolean { return this.blocks.get(block)?.id !== undefined; }
 
-  /** Let a paragraph stand for `block`, whose Markdown is `source`. Returns its text in the draft. */
+  /** Let a paragraph stand for `block`, whose Markdown is `source`. Returns its text in the draft. A
+   * block keeps the stand-in it has: the present draft contains it. */
   add(block: RichNode, source: string): string {
+    const known = this.blocks.get(block)?.id;
+    if (known !== undefined) return STAND_IN + known + STAND_IN;
     const id = String(++this.count), text = STAND_IN + id + STAND_IN, { schema } = block.type;
     this.blocks.set(block, { node: schema.nodes.paragraph.create(null, schema.text(text)), id, source });
     this.sources.set(id, source);
@@ -137,10 +140,16 @@ export class StandIns {
   }
 
   /** To the parser an empty item right below an indented code block is text. Give the lists that start
-   * with one there, also inside a quote, a `<br />` in it, so the code block can stay as it is. Whether
-   * there are any. */
-  tagItemsBelowCode(doc: RichNode): boolean {
+   * with one there now, also inside a quote, a `<br />` in it, so the code block can stay as it is.
+   * Whether there are any. */
+  tagItemsBelowCode(doc: RichNode, before: RichNode | undefined): boolean {
     let above: RichNode | undefined, found = false;
+    const placed = new Set<RichNode>();
+    before?.forEach(block => {
+      if (above?.type.name === 'code_block') placed.add(block);
+      if (!isEmptyRichParagraph(block)) above = block;
+    });
+    above = undefined;
     const tagged = (node: RichNode): RichNode | null => {
       const { name } = node.type, first = node.firstChild;
       const next = !first ? null : name === 'list_item' ? isEmptyRichParagraph(first) ? first.copy(Fragment.from(
@@ -149,7 +158,7 @@ export class StandIns {
       return next && node.copy(node.content.replaceChild(0, next));
     };
     doc.forEach(block => {
-      const node = above?.type.name === 'code_block' && !this.blocks.has(block) ? tagged(block) : null;
+      const node = above?.type.name === 'code_block' && !placed.has(block) && !this.blocks.has(block) ? tagged(block) : null;
       if (node) { this.blocks.set(block, { node }); found = true; }
       if (!isEmptyRichParagraph(block)) above = block;
     });

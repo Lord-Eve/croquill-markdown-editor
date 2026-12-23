@@ -253,9 +253,9 @@ export async function editSource(source: string, target: string, action: string)
   } finally { await s.destroy(); }
 }
 
-/** Empty paragraphs in a long document (work order 17). Each step puts the caret after `needle`, or
+/** Keys and text in a long document (work orders 17 and 18). Each step puts the caret after `needle`, or
  * leaves it where it is, sends the keys and publishes. `parses` counts full reparses, as below. */
-export async function emptyParagraphs(source: string, steps: [needle: string, keys: string[], typed: string][]) {
+export async function keysAndText(source: string, steps: [needle: string, keys: string[], typed: string][]) {
   const s = makeSurface(), w = window as any;
   try {
     w.largeInput = Math.floor(source.length / 2); w.largeParses = 0;

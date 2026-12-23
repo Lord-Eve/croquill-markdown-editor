@@ -398,6 +398,9 @@ function guardText(value: string, line: string, firstLine: boolean): string {
   return value;
 }
 
+/** A list item of two dashes or stars makes a thematic break together with its marker: `- --`. */
+export const joinsMarker = (line: string) => /^(?:(?:-[ \t]*){2,}|(?:\*[ \t]*){2,})$/.test(unmarkSpaces(line).replace(/^[ \t]+/, ''));
+
 /** A `#` after a space at the end of an ATX heading would close it and not be text. */
 export const guardHeadingEnd = (value: string) => value.replace(/(^|[ \t\uFDD0-\uFDD4])(#+[ \t\uFDD0-\uFDD4]*)$/, '$1\\$2');
 

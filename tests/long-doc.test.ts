@@ -184,13 +184,36 @@ describe('long document publishing', () => {
       ['', [], '丁', 400, section(400).replace('>乙400号', '>乙400号\n>\n>丁')],
       ['丙599号', ['Enter'], '', 599, section(599).trimEnd() + '\n\n\n\n\n'],
     ];
-    const { loadParses, results } = await page.evaluate(args => (window as any).checks.emptyParagraphs(...args),
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.keysAndText(...args),
       [sections.join(''), steps.map(([needle, keys, typed]) => [needle, keys, typed])] as const);
     expect(loadParses).toBeGreaterThan(0);
     const expected = [...sections];
     steps.forEach(([, , , index, text], k) => {
       expected[index] = text;
       // Every byte outside the edited paragraph stays as it was.
+      expect(results[k].text).toBe(expected.join(''));
+    });
+    expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
+  }, 60000);
+
+  // Work order 18: a space at the end of a text, and what is typed after it, stay an edit of that block.
+  it('writes spaces at the end of a text in a long document without reparsing the whole document', async () => {
+    const texts = ['标题', '段落', '列项', '格子'];
+    const section = (i: number, edit = (text: string) => text) => {
+      const [heading, paragraph, item, cell] = texts.map(name => edit(name + i + '号'));
+      return `## ${heading} ##\n\n${paragraph}\n\n* 甲\n* ${item}\n\n|左|右|\n|:-|-:|\n|一|${cell}|\n\n`;
+    };
+    const sections = Array.from({ length: 600 }, (_, i) => section(i)), expected = [...sections];
+    const steps = texts.flatMap((name, k) => [' ', '丙', ' '].map((typed, step) => {
+      const index = 100 + k * 100, needle = name + index + '号';
+      return { needle: step ? '' : needle, typed, index, text: section(index, text => text === needle ? text + [' ', ' 丙', ' 丙 '][step] : text) };
+    }));
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.keysAndText(...args),
+      [sections.join(''), steps.map(({ needle, typed }) => [needle, [], typed])] as const);
+    expect(loadParses).toBeGreaterThan(0);
+    steps.forEach(({ index, text }, k) => {
+      expected[index] = text;
+      // Every byte outside the edited text stays as it was.
       expect(results[k].text).toBe(expected.join(''));
     });
     expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));

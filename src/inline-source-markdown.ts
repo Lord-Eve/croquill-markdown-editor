@@ -2,7 +2,7 @@ import type { Ctx } from '@milkdown/kit/ctx';
 import { remarkStringifyOptionsCtx } from '@milkdown/kit/core';
 import type { Root } from '@milkdown/kit/transformer';
 import type { Handle } from 'mdast-util-to-markdown';
-import { escapeCellPipes, escapeLiteralText, guardHeadingEnd, guardLineStart, headingContentRange } from './inline-source';
+import { escapeCellPipes, escapeLiteralText, guardHeadingEnd, guardLineStart, headingContentRange, joinsMarker } from './inline-source';
 
 interface SourceNode {
   type: string;
@@ -158,10 +158,15 @@ const writeSourceText: Handle = (node, parent, state, info) => {
     else if (/ {2,}$/.test(value)) value = value.slice(0, -1) + '&#x20;';
   }
   if (info.before !== '\n' && info.before !== '\r' && info.before !== '') return value;
-  if (!state.stack.includes('paragraph')) return value;
+  // The lines of a heading with an underline start like those of a paragraph.
+  if (!state.stack.includes('paragraph') && !state.stack.includes('headingSetext')) return value;
   let rest = '';
   for (let at = index + 1; at < siblings.length && !isSoftBreak(siblings[at]); at++) rest += siblings[at].type === 'text' ? siblings[at].value : 'x';
-  return guardLineStart(value, value + rest, !siblings.slice(0, Math.max(index, 0)).some(sibling => isSoftBreak(sibling) || sibling.type === 'break'));
+  const firstLine = !siblings.slice(0, Math.max(index, 0)).some(sibling => isSoftBreak(sibling) || sibling.type === 'break');
+  const guarded = guardLineStart(value, value + rest, firstLine);
+  // The first block of a list item is right behind the marker.
+  return guarded === value && firstLine && state.stack.at(-3) === 'listItem' && state.indexStack.at(-2) === 0 && joinsMarker(value + rest)
+    ? value.replace(/(?=[-*])/, '\\') : guarded;
 };
 
 export function configureInlineSource(ctx: Ctx): void {

@@ -6,7 +6,7 @@ import { trailingConfig } from '@milkdown/kit/plugin/trailing';
 import { isImageFile } from './images';
 import { hasFileTransfer } from './file-drop';
 import { commandsCtx, editorViewCtx, nodesCtx, parserCtx, serializerCtx, remarkPluginsCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
-import { docSchema, emphasisKeymap, emphasisStarInputRule, emphasisUnderscoreInputRule, headingKeymap, wrapInHeadingInputRule, inlineCodeInputRule, inlineCodeKeymap, strongInputRule, strongKeymap } from '@milkdown/kit/preset/commonmark';
+import { docSchema, emphasisKeymap, emphasisStarInputRule, emphasisUnderscoreInputRule, headingKeymap, wrapInHeadingInputRule, inlineCodeInputRule, inlineCodeKeymap, strongInputRule, strongKeymap, syncListOrderPlugin } from '@milkdown/kit/preset/commonmark';
 import { insertTableCommand, strikethroughInputRule, strikethroughKeymap } from '@milkdown/kit/preset/gfm';
 import { imageBlockSchema } from '@milkdown/kit/component/image-block';
 import { $inputRule, $prose } from '@milkdown/kit/utils';
@@ -41,6 +41,7 @@ import { RESERVED, unmarkSpaces } from './draft-marks';
 import { adoptMarks, markEdgeSpaces, publishDraft, StandIns } from './draft-source';
 import { sameDocument } from './rich-match';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
+import { listLabelPlugin } from './list-labels';
 import { applyListOrders, listItemMarkers, planListMove, writeListMarkers, type ListMovePlan } from './list-markers';
 import { preserveTableSource } from './table-source';
 import { configureEmptyListItems, preserveEmptyListSource } from './empty-list';
@@ -50,7 +51,7 @@ import { highlightMark } from './highlight';
 import { configureInlineSource } from './inline-source-markdown';
 import { blockSpans, deleteHeadingAttribute, handleSourceArrow, handleSourceEnter, inlineSourcePlugin, insertOrEditLink, linkAtCoords, toggleInlineSyntax, visibleText } from './inline-source-view';
 import { customHeadingId, matchHeading } from './heading-anchors';
-import { INLINE_OBJECT, isOpenLinkClick } from './inline-source';
+import { guardLineStart, INLINE_OBJECT, isOpenLinkClick } from './inline-source';
 import { hasPlainExtension, preserveRenderedSource } from './rendered-source';
 import { configureTocFootnotes, footnoteInputRule, handleTocFootnoteKey, tocBlock, tocFootnotePlugin } from './toc-footnotes';
 import { richMarkdownTransforms } from './rich-markdown';
@@ -196,6 +197,8 @@ function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, seri
       }
       return true;
     }
+    // At the start of a line, as with an underline below it, the text of a heading can start a block.
+    if (block.type.name === 'heading' && guardLineStart(next.textContent, next.textContent, true) !== next.textContent) return false;
     // A heading's generated ID can change together with its text. Compare its inline content.
     const from = block.content.findDiffStart(next.content), end = block.content.findDiffEnd(next.content);
     if (from == null || !end) return true;
@@ -941,10 +944,10 @@ export class MarkdownSurface {
   }
 
   /** Remember the source of the last published document for an exact undo. */
-  private keepSource(): void {
+  private keepSource(index = this.blockIndex && copyIndex(this.blockIndex)): void {
     const doc = this.richSnapshot;
     if (!doc) return;
-    this.richEnterSources = [{ doc, text: this.raw, drafted: this.drafted, index: this.blockIndex && copyIndex(this.blockIndex) },
+    this.richEnterSources = [{ doc, text: this.raw, drafted: this.drafted, index },
       ...this.richEnterSources.filter(entry => entry.doc !== doc).slice(0, 15)];
   }
 
@@ -1032,8 +1035,15 @@ export class MarkdownSurface {
       },
     };
     if (before && this.blockIndex && !this.plainDraft && !this.forceFullSerialization) {
+      const { first, oldEnd } = changedBlocks(before, after), { ranges } = this.blockIndex;
+      const lineEnds = (text: string) => text.slice(ranges[first].from, ranges[first].to).match(/[ \t\\]*(?:\r\n|\r|\n)/g)?.join('') ?? '';
+      const ends = oldEnd > first ? lineEnds(this.draft) : '', index = ends ? copyIndex(this.blockIndex) : null;
       const local = localMarkdown(this.blockIndex, this.draft, before, after, writer, options);
-      if (local !== null) return this.publish(local);
+      if (local !== null) {
+        // The document does not tell how a line break or the underline of a heading was spelled.
+        if (index && lineEnds(local) !== ends) this.keepSource(index);
+        return this.publish(local);
+      }
       this.keepSource();
     }
     // Without any text the file is empty.
@@ -1072,7 +1082,7 @@ export class MarkdownSurface {
         preserveUntouchedSource(this.draft, serialized, old, target, accepts, { ...options, scope });
     };
     let result = attempt();
-    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && this.standIns.tagItemsBelowCode(after)]) {
+    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && this.standIns.tagItemsBelowCode(after, before)]) {
       if (result !== null || !adapt()) continue;
       target = this.standIns.apply(after);
       serialized = write();
@@ -1271,6 +1281,8 @@ export class MarkdownSurface {
       // them to block boundaries. Keep ProseMirror's native inline/block drops.
       await crepe.editor.remove(dropIndicatorPlugin);
       crepe.editor.use($prose(deferredLayout));
+      await crepe.editor.remove(syncListOrderPlugin);
+      crepe.editor.use($prose(listLabelPlugin));
       await crepe.editor.remove(wrapInHeadingInputRule);
       crepe.editor.use($inputRule(() => new InputRule(/^(#{1,6})\s$/, (state, match, from, to) => {
         const pos = state.doc.resolve(from), heading = state.schema.nodes.heading;

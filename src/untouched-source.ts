@@ -7,12 +7,14 @@ import { guardLineStart, headingContentRange } from './inline-source';
 import { insertedItemNumbers, numberLike, orderedMarker } from './list-enter';
 import { preservedBlocksOf } from './preserved-blocks';
 import { isUntouched } from './rich-match';
+import { isInlineNode, sameSource } from './same-source';
 export { matchesRichDocument } from './rich-match';
 
 interface SourceNode {
   type: string;
   value?: string;
   ordered?: boolean | null;
+  checked?: boolean | null;
   start?: number | null;
   children?: SourceNode[];
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -216,13 +218,18 @@ const normalizeLineContent = (line: ParagraphLine) => line.content.replace(/[ \t
 const hiddenSpaces = (oldLine: ParagraphLine | undefined, newLine: ParagraphLine) =>
   oldLine && !oldLine.eol && !newLine.eol ? /[ \t]*$/.exec(oldLine.content)![0] : '';
 
+/** How the hard break after a line is spelled: as before, but two spaces need text in front of them. */
+const breakAfter = (line: ParagraphLine, old: string | undefined) => line.hardBreak && (line.content && old || line.hardBreak);
+
 function sameLine(oldLine: ParagraphLine, newLine: ParagraphLine): boolean {
   if (Boolean(oldLine.hardBreak) !== Boolean(newLine.hardBreak)) return false;
-  // In front of a line ending a space is text: a line with it and one without it are not the same.
-  const left = oldLine.eol ? oldLine.content : normalizeLineContent(oldLine), right = newLine.content;
+  // A space at the end of a line is text, except for those that a last line has in the file only.
+  const left = oldLine.eol ? oldLine.content : oldLine.content.replace(/[ \t]+$/, ''), right = newLine.content;
   if (left === right || !left || !right) return left === right;
   // The writer protects every line that could start a block, also one that did not in this place.
-  return guardLineStart(left, left, false) === right || hasEquivalentMarkdownStructure(left + '.', right + '.');
+  if (guardLineStart(left, left, false) === right) return true;
+  const a = left + '.', b = right + '.';
+  return hasEquivalentMarkdownStructure(a, b) && sameSource(parseMarkdownAst(a), parseMarkdownAst(b), a, b);
 }
 
 function quoteMarkerPrefix(oldLines: ParagraphLine[], splitIdx: number, quoteDepth: number): string | null {
@@ -250,7 +257,7 @@ function renderCarriedLines(
     if (oldLine && sameLine(oldLine, newLine)) {
       parts.push(oldLine.raw);
     } else if (oldLine) {
-      parts.push(oldLine.prefix + newLine.content + (newLine.hardBreak ? (oldLine.hardBreak || newLine.hardBreak) : ''));
+      parts.push(oldLine.prefix + newLine.content + breakAfter(newLine, oldLine.hardBreak));
     } else {
       parts.push((defaultPrefix ?? newLine.prefix) + newLine.content + newLine.hardBreak);
     }
@@ -284,7 +291,7 @@ function renderParagraphEdit(
     const anchor = oldLines[splitAnchor];
     const line0 = anchor && sameLine(anchor, newLines[0])
       ? anchor.content + anchor.hardBreak
-      : newLines[0].content + (newLines[0].hardBreak ? (anchor?.hardBreak || newLines[0].hardBreak) : '');
+      : newLines[0].content + breakAfter(newLines[0], anchor?.hardBreak);
     if (newLines.length === 1) return line0;
     const carried = renderCarriedLines(oldLines.slice(splitAnchor + 1), newLines.slice(1), null, eol);
     return joinParts([line0, ...carried.parts], [anchor?.eol || eol, ...carried.eols], eol);
@@ -302,14 +309,14 @@ function renderParagraphEdit(
       if (oldLine && sameLine(oldLine, newLine)) {
         parts.push(oldLine.content + oldLine.hardBreak);
       } else {
-        parts.push(newLine.content + (newLine.hardBreak ? ((oldLine?.hardBreak || oldLines[0].hardBreak) || newLine.hardBreak) : hiddenSpaces(oldLine, newLine)));
+        parts.push(newLine.content + (breakAfter(newLine, oldLine?.hardBreak || oldLines[0].hardBreak) || hiddenSpaces(oldLine, newLine)));
       }
       eols.push(oldLine?.eol || oldLines[0].eol || eol);
     } else if (oldLine && sameLine(oldLine, newLine)) {
       parts.push(oldLine.raw);
       eols.push(oldLine.eol || eol);
     } else if (oldLine) {
-      parts.push(oldLine.prefix + newLine.content + (newLine.hardBreak ? (oldLine.hardBreak || newLine.hardBreak) : hiddenSpaces(oldLine, newLine)));
+      parts.push(oldLine.prefix + newLine.content + (breakAfter(newLine, oldLine.hardBreak) || hiddenSpaces(oldLine, newLine)));
       eols.push(oldLine.eol || eol);
     } else {
       // A new line inside a quote copies the quote markers of the line it was added after.
@@ -359,7 +366,7 @@ function renderSplitParagraphs(
       firstParts.push(j === 0 ? oldLine.content + oldLine.hardBreak : oldLine.raw);
     } else {
       const prefix = j === 0 ? '' : oldLine.prefix;
-      firstParts.push(prefix + newLine.content + (newLine.hardBreak ? (oldLine.hardBreak || newLine.hardBreak) : ''));
+      firstParts.push(prefix + newLine.content + breakAfter(newLine, oldLine.hardBreak));
     }
     firstEols.push(oldLine.eol || eol);
   }
@@ -389,7 +396,7 @@ function renderSplitParagraphs(
       }
       const body0 = sameLine(carried0, lines[0])
         ? carried0.content + carried0.hardBreak
-        : lines[0].content + (lines[0].hardBreak ? (carried0.hardBreak || lines[0].hardBreak) : '');
+        : lines[0].content + breakAfter(lines[0], carried0.hardBreak);
       const line0 = prefix0 + body0;
       if (lines.length === 1) {
         out += line0;
@@ -400,7 +407,7 @@ function renderSplitParagraphs(
     } else if (p === typedNew.length - 1) {
       const prefix0 = quoteDepth > 0 ? (linePrefix ?? lines[0].prefix) : '';
       const carriedHardBreak = !firstLines[splitIdx].hardBreak ? oldLines[splitIdx].hardBreak : '';
-      const line0 = prefix0 + lines[0].content + (lines[0].hardBreak ? (carriedHardBreak || lines[0].hardBreak) : '');
+      const line0 = prefix0 + lines[0].content + breakAfter(lines[0], carriedHardBreak);
       if (lines.length === 1) {
         out += line0;
       } else {
@@ -419,29 +426,6 @@ function renderSplitParagraphs(
   return out;
 }
 
-const CONTAINERS = new Set(['root', 'blockquote', 'list', 'listItem', 'table', 'tableRow', 'footnoteDefinition']);
-const LITERALS = new Set(['code', 'math', 'html', 'thematicBreak', 'definition', 'croquillRawBlock']);
-const isInline = (node: SourceNode) => !CONTAINERS.has(node.type) && !LITERALS.has(node.type) && !['paragraph', 'heading', 'tableCell'].includes(node.type);
-
-/** The lines of a text block or an inline node without what only belongs to their place: container
- * markers, the padding of a cell, the fences of a heading, the spelling of a line break. */
-function textOf(node: SourceNode, body: string): string[] {
-  let text = slice(body, node);
-  if (node.type === 'heading') { const { from, to } = headingContentRange(text); text = text.slice(from, to); }
-  if (node.type === 'tableCell') text = text.replace(/^\|?[ \t]*/, '').replace(/[ \t]*\|?$/, '');
-  return text.split(newline).map((line, i) => (i ? line.replace(/^[ \t>]*/, '') : line).replace(isInline(node) ? /$^/ : /(?:[ \t]+|\\)$/, ''));
-}
-
-/** Whether two nodes with the same structure are also the same text. Inline Markdown is text in the
- * editor: a space more inside the parentheses of a link, or a backslash less, is an edit. */
-function sameSource(a: SourceNode, b: SourceNode, oldBody: string, nextBody: string): boolean {
-  if (LITERALS.has(a.type)) return true;
-  if (CONTAINERS.has(a.type)) return (a.children ?? []).every((child, i) => sameSource(child, b.children![i], oldBody, nextBody));
-  if (a.position?.start.offset == null || b.position?.start.offset == null) return true;
-  const left = textOf(a, oldBody), right = textOf(b, nextBody);
-  return left.length === right.length && left.every((line, i) => line === right[i] || guardLineStart(line, line, !i) === right[i]);
-}
-
 /** Whether the content of a list item starts on the line below its marker, after an empty paragraph. */
 const startsBelow = (item: SourceNode, text: string) =>
   !item.children?.length || newline.test(text.slice(start(item), start(item.children[0])));
@@ -456,10 +440,8 @@ function itemMarker(item: SourceNode, text: string): string {
  * A `<br />` on a line of its own goes on until a blank line, and text right below a table is one more row. */
 function needsBlankLine(above: SourceNode, list: SourceNode, text: string): boolean {
   if (isEmptyBreakHtml(above) || above.type === 'table' && list.type === 'paragraph') return true;
-  if (list.type !== 'list' || !list.children?.length || !startsBelow(list.children[0], text) && !(list.ordered && list.start !== 1)) return false;
-  let last = above;
-  while (['blockquote', 'list', 'listItem'].includes(last.type) && last.children?.length) last = last.children.at(-1)!;
-  return last.type === 'paragraph' && !!last.children?.length;
+  return list.type === 'list' && !!list.children?.length && (startsBelow(list.children[0], text) || !!list.ordered && list.start !== 1) &&
+    above.type === 'paragraph' && !!above.children?.length;
 }
 
 /** Whether a block right below another one, without a blank line, can become part of it or change what
@@ -559,8 +541,13 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       markdownNodeSignature(a, old.body) === markdownNodeSignature(b, next.body) && sameSource(a, b, old.body, next.body);
     if (same) return mark && a.type === 'list' ? withMark(a, old.body, mark) : raw;
     if (a.type !== b.type) return fresh(b);
+    if (a.type === 'heading' && !raw.startsWith('#')) {
+      // The text of a heading with an underline is at the start of a line. It must not start a block there.
+      const heading = slice(next.body, b), { from, to } = headingContentRange(heading), text = heading.slice(from, to);
+      if (heading.startsWith('#') && guardLineStart(text, text, true) !== text) return fresh(b);
+    }
     if (wholeBlocksOnly && a.type !== 'root') return written();
-    if (isInline(a) && !newline.test(raw)) return fresh(b);
+    if (isInlineNode(a) && !newline.test(raw)) return fresh(b);
     if (a.type === 'code' || a.type === 'math') return literalBlock(raw, a.value!, b.value!) ?? fresh(b);
     if (a.type === 'text' && newline.test(raw)) return textLines(raw, fresh(b), a.value!, b.value!);
     const left = a.children, right = b.children;
@@ -790,7 +777,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         const prevOld = prevAt !== undefined ? left[prevAt] : undefined;
         const prevNew = right[i - 1], curNew = right[i];
         const splitChildIdx = (prevNew.children?.length ?? 0) - 1;
-        if (prevOld?.type === 'listItem' && prevNew.type === 'listItem' && curNew.type === 'listItem' &&
+        if (prevOld?.type === 'listItem' && prevNew.type === 'listItem' && curNew.type === 'listItem' && prevOld.checked === curNew.checked &&
             prevOld.children?.length && curNew.children?.length === 1 &&
             splitChildIdx >= 0 && splitChildIdx < prevOld.children.length &&
             prevOld.children[splitChildIdx].type === 'paragraph' &&
@@ -892,7 +879,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     const candidate = old.prefix + render(oldRoot, newRoot, before, after);
     if (tried.has(candidate)) return null;
     tried.add(candidate);
-    if (candidate === serialized && !candidate.includes(EMPTY_PARAGRAPH_MARK)) return candidate;
+    if (candidate === serialized && !candidate.includes(EMPTY_PARAGRAPH_MARK)) return accept(candidate) ? candidate : null;
     return settleEmptyParagraphs(candidate, serialized, eol, accept);
   };
   const attempts = () => attempt(false, false) ?? attempt(true, false) ?? attempt(true, true);
