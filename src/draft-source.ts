@@ -9,7 +9,7 @@ import { hasEquivalentMarkdownBody } from './fidelity';
  * placeholders in the draft, and `publishDraft` puts the real text in their place:
  * - The spaces at the edges of a line, which a parser drops. Each one is a mark (src/draft-marks.ts).
  * - A block whose own Markdown is read as something else, such as a paragraph with half an HTML tag.
- *   A stand-in paragraph takes its place, so all other blocks are still checked one by one.
+ *   A stand-in takes its place, so all other blocks are still checked one by one.
  */
 
 /** Where a text block is: the first paragraph of a list item with more content, or of a task item,
@@ -106,35 +106,63 @@ export function markEdgeSpaces(doc: RichNode, opened: RichNode | undefined): Ric
   return content === doc.content ? doc : doc.copy(content);
 }
 
+/** The document for a copy with formats. A copied text can start with a space, which HTML only has when
+ * the Markdown spells it as a reference. */
+export function referenceLeads(node: RichNode): RichNode {
+  if (node.isLeaf || node.type.spec.code) return node;
+  const all = node.content.content;
+  return node.copy(Fragment.fromArray(all.map((child, i) => {
+    if (!node.isTextblock) return referenceLeads(child);
+    const spaces = isPlainText(child) && (!i || all[i - 1].type.name === 'hardbreak') && /^[ \t]+/.exec(child.text!)?.[0];
+    return spaces ? child.type.schema.text(referenceFirst(spaces) + child.text!.slice(spaces.length)) : child;
+  })));
+}
+
 /** An undone step brings a document back with new nodes for the blocks it changed. They belong to the
  * same draft as those of the equal document `from`, so they get the same marks. */
 export function adoptMarks(doc: RichNode, from: RichNode): void {
+  if (doc.childCount !== from.childCount) return;
   doc.forEach((child, _offset, i) => {
     const same = from.child(i);
     if (child !== same) marked.block.set(child, marked.block.get(same) ?? same);
   });
 }
 
-const STAND_INS = new RegExp(`${STAND_IN}(\\d+)${STAND_IN}`, 'g');
+const NUMBER = `${STAND_IN}(\\d+)${STAND_IN}`, EOL = '(?:\\r\\n|\\r|\\n)';
+const STAND_INS = new RegExp(`(?:# |> |(?:[-*+]|\\d{1,9}[.)])[ \\t]+)?${NUMBER}|\\| *${NUMBER} *\\|${EOL}\\| *-+ *\\|(?:${EOL}\\| *\\|)?`, 'g');
 
-/** The blocks that take the place of others in the draft's document, by editor node: the paragraphs for
+/** The Markdown of a stand-in. It is a heading, a quote, a list or a table for one of those, and a
+ * paragraph for anything else: a block right above or below it, without a blank line, is then read as it
+ * is next to the block itself. */
+function standInText(block: RichNode, source: string, id: string): string {
+  const { name } = block.type, number = STAND_IN + id + STAND_IN;
+  if (name === 'heading') return '# ' + number;
+  if (name === 'blockquote' || name === 'croquill_alert') return '> ' + number;
+  if (name === 'table') return `|${number}|${/\r\n|\r|\n/.exec(source)?.[0] ?? '\n'}|-|`;
+  const marker = /^(?:bullet|ordered)_list$/.test(name) ? /^(?:[-*+]|\d{1,9}[.)])/.exec(source) : null;
+  return marker ? marker[0] + ' ' + number : number;
+}
+
+/** The blocks that take the place of others in the draft's document, by editor node: the stand-ins for
  * blocks which cannot be read back, and lists that need a tag in their first item. They stay known as
  * long as the node does, so a block that was not written right the last time is not checked against the
  * editor later either, when only its neighbours change. */
 export class StandIns {
-  private readonly blocks = new WeakMap<RichNode, { node: RichNode; id?: string; source?: string }>();
+  private readonly blocks = new WeakMap<RichNode, { node: RichNode; stands?: { id: string; source: string; text: string } }>();
   private readonly sources = new Map<string, string>();
   private count = 0;
 
-  has(block: RichNode): boolean { return this.blocks.get(block)?.id !== undefined; }
+  constructor(private readonly parse: (markdown: string) => RichNode) {}
 
-  /** Let a paragraph stand for `block`, whose Markdown is `source`. Returns its text in the draft. A
-   * block keeps the stand-in it has: the present draft contains it. */
+  has(block: RichNode): boolean { return !!this.blocks.get(block)?.stands; }
+
+  /** Let a number stand for `block`, whose Markdown is `source`. Returns its text in the draft. A block
+   * keeps the stand-in it has: the present draft contains it. */
   add(block: RichNode, source: string): string {
-    const known = this.blocks.get(block)?.id;
-    if (known !== undefined) return STAND_IN + known + STAND_IN;
-    const id = String(++this.count), text = STAND_IN + id + STAND_IN, { schema } = block.type;
-    this.blocks.set(block, { node: schema.nodes.paragraph.create(null, schema.text(text)), id, source });
+    const known = this.blocks.get(block)?.stands;
+    if (known) return known.text;
+    const id = String(++this.count), text = standInText(block, source, id);
+    this.blocks.set(block, { node: this.parse(text).firstChild!, stands: { id, source, text } });
     this.sources.set(id, source);
     return text;
   }
@@ -171,7 +199,7 @@ export class StandIns {
     for (let i = 0; i < doc.childCount; i++) {
       const entry = this.blocks.get(doc.child(i));
       if (!entry) continue;
-      if (entry.id !== undefined) this.sources.set(entry.id, entry.source!);
+      if (entry.stands) this.sources.set(entry.stands.id, entry.stands.source);
       content = content.replaceChild(i, entry.node);
     }
     return content === doc.content ? doc : doc.copy(content);
@@ -179,13 +207,13 @@ export class StandIns {
 
   /** The draft with the Markdown of the blocks themselves. */
   expand(draft: string): string {
-    return draft.includes(STAND_IN) ? draft.replace(STAND_INS, (_text, id: string) => this.sources.get(id)!) : draft;
+    return draft.includes(STAND_IN) ? draft.replace(STAND_INS, (_text, id?: string, inTable?: string) => this.sources.get(id ?? inTable!)!) : draft;
   }
 
   /** Forget the sources that none of the kept drafts uses. */
   prune(drafts: string[]): void {
     if (this.sources.size < 100) return;
-    const used = new Set(drafts.flatMap(draft => [...draft.matchAll(STAND_INS)].map(match => match[1])));
+    const used = new Set(drafts.flatMap(draft => [...draft.matchAll(STAND_INS)].map(match => match[1] ?? match[2])));
     for (const id of this.sources.keys()) if (!used.has(id)) this.sources.delete(id);
   }
 }

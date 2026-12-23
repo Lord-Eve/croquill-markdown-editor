@@ -66,8 +66,9 @@ function enqueue(queues: Map<string, SourceQueue>, key: string, node: SourceNode
   else queues.set(key, { nodes: [node], next: 0 });
 }
 
-/** Restore unchanged extension-bearing blocks, including their literal separators. */
-export function preserveRenderedSource(original: string, serialized: string): string {
+/** Restore unchanged extension-bearing blocks, including their literal separators. `verbatim` tells that
+ * `serialized` comes from the editor: inline Markdown is text there, so another spelling is an edit. */
+export function preserveRenderedSource(original: string, serialized: string, verbatim = false): string {
   if (original === serialized) return serialized;
   if (!/==|<!--|\[!|\[\^|\[toc\]/i.test(original) && !hasPlainExtension(original)) return serialized;
   const before = parseMarkdownAst(original), after = parseMarkdownAst(serialized);
@@ -83,7 +84,7 @@ export function preserveRenderedSource(original: string, serialized: string): st
   for (const right of after.children as SourceNode[]) {
     const queue = sources.get(JSON.stringify(semantic(right)));
     const left = queue?.nodes[queue.next++];
-    if (!left || !hasRenderedSyntax(left, original) || !sameSource(left, right, original, serialized)) continue;
+    if (!left || !hasRenderedSyntax(left, original) || verbatim && !sameSource(left, right, original, serialized)) continue;
     const a = range(left, original, before as SourceNode), b = range(right, serialized, after as SourceNode);
     if (a && b) wholeBlocks.set(right, { ...b, text: original.slice(a.from, a.to) });
   }

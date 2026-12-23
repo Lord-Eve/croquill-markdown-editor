@@ -110,6 +110,11 @@ function sameBlock(a: RichNode, b: RichNode, inCell = false): boolean {
     const body = (node: RichNode) => String(node.attrs.value).replace(/[ \t\r\n]+$/, '');
     return body(a) === body(b);
   }
+  // The source of a comment has the markers of the quote or list it is in now.
+  if (a.type.name === 'croquill_html_comment' && a.type === b.type) {
+    const comment = (node: RichNode) => node.attrs.logicalValue || node.attrs.value;
+    return comment(a) === comment(b);
+  }
   if (!sameNodeMarkup(a, b)) return false;
   if (a.isTextblock) return !a.type.spec.code && sameText(a, b, inCell);
   // A heading can start a list item. The empty paragraph in front of one is not in the file.

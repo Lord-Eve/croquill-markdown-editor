@@ -238,6 +238,12 @@ describe('untouched source through the real app', () => {
       // The next heading only gets another ID. The spaces after the paragraph above are not on screen.
       ['# 同\n\n同\n--\n', { after: '同' }, ['甲'], '# 同甲\n\n同\n--\n', '丁', '# 同甲丁\n\n同\n--\n'],
       ['甲  \n\n乙\n\n丙\n', { after: '乙' }, ['Enter'], '甲  \n\n乙\n\n\n\n丙\n', '丁', '甲  \n\n乙\n\n丁\n\n丙\n'],
+      // A broken tag in a block changes nothing about the lines right above and below it.
+      ['丙\n# 甲 <kbd>K</kbd> 乙\n丁\n', { after: '<kb' }, ['x'], '丙\n# 甲 <kbxd>K</kbd> 乙\n丁\n', 'y', '丙\n# 甲 <kbxyd>K</kbd> 乙\n丁\n'],
+      ['丙\n* 甲 <kbd>K</kbd> 乙\n# 丁\n', { after: '<kb' }, ['x'], '丙\n* 甲 <kbxd>K</kbd> 乙\n# 丁\n', 'y', '丙\n* 甲 <kbxyd>K</kbd> 乙\n# 丁\n'],
+      ['* 丙\n>甲 <kbd>K</kbd> 乙\n* 丁\n', { after: '<kb' }, ['x'], '* 丙\n>甲 <kbxd>K</kbd> 乙\n* 丁\n', 'y', '* 丙\n>甲 <kbxyd>K</kbd> 乙\n* 丁\n'],
+      ['丙\n|甲 <kbd>K</kbd>|乙|\n|:-|-:|\n|戊|己|\n* 丁\n', { after: '<kb' }, ['x'], '丙\n|甲 <kbxd>K</kbd>|乙|\n|:-|-:|\n|戊|己|\n* 丁\n', 'y',
+        '丙\n|甲 <kbxyd>K</kbd>|乙|\n|:-|-:|\n|戊|己|\n* 丁\n'],
       // The space in front of the paragraph is not part of the protected block above it.
       ['1. 甲\n\n   乙\n[TOC]\n\n 丙\n-   丁\n', { before: '丙' }, ['Enter'], '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 丙\n-   丁\n', '戊', '1. 甲\n\n   乙\n[TOC]\n\n<br />\n\n 戊丙\n-   丁\n'],
     ],
@@ -400,6 +406,21 @@ describe('untouched source through the real app', () => {
     expect(await app.text()).toBe(source);
   }), 30000);
 
+  // The parser fails at a reference link. The document it reads next must not end up inside this one.
+  it('keeps the rest after a reference link that cannot be read', () => withApp(async app => {
+    const source = between('| 甲 | 乙 |\n| - | - |\n| 丙 | 丁 |\n') + '\n<div>\n\n[r]: https://a.b\n\n</div>\n';
+    await app.open(source);
+    await app.place({ after: '丙' });
+    await app.page.keyboard.insertText('[文][r]');
+    const edited = source.replace('丙', '丙[文][r]');
+    expect((await app.state()).text).toBe(edited);
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(edited.replace('尾', '尾字'));
+    for (let step = 0; step < 2; step++) await app.undo();
+    expect(await app.text()).toBe(source);
+  }), 30000);
+
   it('finds the opened text again when an undone list shows other numbers', () => withApp(async app => {
     const original = '+ 单项\n\n1) 一\n2) 二\n', { keyboard } = app.page;
     await app.open(original);
@@ -425,6 +446,22 @@ describe('untouched source through the real app', () => {
     await app.press(key);
     expect((await app.state()).text).toBe(between(edited).replace('尾', '尾字'));
     expect((await app.undo()).text).toBe(text);
+  }), 30000);
+
+  // The draft uses these noncharacters. A document that has them itself is written without it.
+  it.concurrent.each(['\uFDD0', '\uFDD2', '\uFDD51\uFDD5', '\uFDD6'])('keeps text with characters that the writer uses as marks: %j', mark => withApp(async app => {
+    const original = between('甲' + mark + '乙\n\n丙\n');
+    await app.open(original);
+    await app.place({ after: '乙' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(original.replace('乙', '乙字'));
+    await app.place({ before: '丙' });
+    await app.page.keyboard.insertText(mark);
+    expect((await app.state()).text).toBe(original.replace('乙', '乙字').replace('丙', mark + '丙'));
+    await app.open(between('甲\n'));
+    await app.place({ before: '甲' });
+    await app.page.keyboard.insertText(mark);
+    expect((await app.state()).text).toBe(between(mark + '甲\n'));
   }), 30000);
 
   it.concurrent.each([['* 甲\n\n```\n码\n', '* 甲\n\n```\n码\n```\n\n字\n'], ['* 甲\n\n```\n码', '* 甲\n\n```\n码\n```\n\n字']])(

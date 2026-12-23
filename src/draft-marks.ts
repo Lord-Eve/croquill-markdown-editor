@@ -10,10 +10,11 @@ export const SPACE_REFERENCE = '\uFDD3';
 export const TAB_REFERENCE = '\uFDD4';
 /** Around the number of a stand-in paragraph. */
 export const STAND_IN = '\uFDD5';
-/** The line of a list item's marker, when the item starts with an empty paragraph. */
-export const ITEM_START = '\uFDD6';
+/** The line of a list item's marker, when the item starts with an empty paragraph. It is only there
+ * while the item is written, so it is more than one character: text must never be taken for it. */
+export const ITEM_START = '\uFDD6\uFDD7\uFDD6';
 
-export const RESERVED = /[\uFDD0-\uFDD6]/;
+export const RESERVED = /[\uFDD0-\uFDD5]/;
 
 /** The marks of single characters as the reader sees them. */
 export const unmarkSpaces = (text: string) => text.replace(/[\uFDD0-\uFDD4]/g, mark => mark === TAB || mark === TAB_REFERENCE ? '\t' : ' ');

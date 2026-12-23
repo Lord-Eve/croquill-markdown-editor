@@ -1,5 +1,6 @@
 import type { Node as RichNode } from '@milkdown/kit/prose/model';
 import { alertTypeOf } from './alert-types';
+import { STAND_IN } from './draft-marks';
 import { isEmptyRichParagraph, settleEmptyParagraphs, settleWritten } from './empty-paragraph-writer';
 import { EMPTY_PARAGRAPH_MARK, isEmptyParagraph } from './empty-paragraphs';
 import { hasEquivalentMarkdownStructure, markdownNodeSignature, parseMarkdownAst, splitFrontmatter } from './fidelity';
@@ -466,7 +467,7 @@ const columnsOf = (text: string) => [.../^[ \t]*/.exec(text)![0]].reduce((column
 /** A block below a list belongs to its last item when it is indented as far as the text of that item.
  * More spaces after the marker of the item keep a block with `columns` of indentation out of it. */
 function indentPast(list: string, columns: number): string {
-  const item = parseMarkdownAst(list).children.at(-1) as SourceNode | undefined, last = item?.type === 'list' ? item.children!.at(-1)! : undefined;
+  const node = parseMarkdownAst(list).children.at(-1) as SourceNode | undefined, last = node?.type === 'list' ? node.children!.at(-1)! : undefined;
   if (!last) return list;
   const from = start(last), column = from - Math.max(list.lastIndexOf('\n', from - 1), list.lastIndexOf('\r', from - 1)) - 1;
   const [head, marker, spaces] = /^([-*+]|\d{1,9}[.)])( {1,4})(?=[^ \t\r\n])/.exec(list.slice(from)) ?? [];
@@ -545,6 +546,8 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       markdownNodeSignature(a, old.body) === markdownNodeSignature(b, next.body) && sameSource(a, b, old.body, next.body);
     if (same) return mark && a.type === 'list' ? withMark(a, old.body, mark) : raw;
     if (a.type !== b.type) return fresh(b);
+    // A stand-in (src/draft-source.ts) has nothing of the old block, apart from the marker of a list.
+    if (a.type !== 'root' && slice(next.body, b).includes(STAND_IN)) return written();
     if (a.type === 'heading' && !raw.startsWith('#')) {
       // The text of a heading with an underline is at the start of a line. It must not start a block there.
       const heading = slice(next.body, b), { from, to } = headingContentRange(heading), text = heading.slice(from, to);

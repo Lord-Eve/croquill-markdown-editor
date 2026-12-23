@@ -37,8 +37,8 @@ import { deferredLayout } from './deferred-layout';
 import { blocksChanged, changedBlocks, copyIndex, fragment, indexMarkdown, localMarkdown, type BlockIndex, type BlockWriter } from './local-markdown';
 import { matchesRichDocument, preserveUntouchedSource, type PreserveOptions } from './untouched-source';
 import { caretParagraph, isEmptyRichParagraph, lastContentIndex, settleEmptyParagraphs, settleWritten, withEmptyParagraphMarks, withoutCaretParagraph } from './empty-paragraph-writer';
-import { RESERVED, unmarkSpaces } from './draft-marks';
-import { adoptMarks, markEdgeSpaces, publishDraft, StandIns } from './draft-source';
+import { RESERVED, unmarkSpaces, writeSpaces } from './draft-marks';
+import { adoptMarks, markEdgeSpaces, publishDraft, referenceLeads, StandIns } from './draft-source';
 import { sameDocument } from './rich-match';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
 import { listLabelPlugin } from './list-labels';
@@ -255,7 +255,7 @@ export class MarkdownSurface {
   private richOriginDocument?: RichNode;
   private drafted?: Drafted;
   private plainDraft = false; // The text contains characters that the draft uses as marks.
-  private readonly standIns = new StandIns();
+  private readonly standIns = new StandIns(text => this.parseRich(text));
   private readonly readBack = new WeakMap<RichNode, boolean>();
   /** The top-level blocks in the draft. */
   private blockIndex: BlockIndex | null = null;
@@ -907,8 +907,7 @@ export class MarkdownSurface {
     const candidate = writeListMarkers(source.text, source.at, current, plan);
     if (!kept || candidate === source.text) return;
     try {
-      const parsed = this.crepe!.editor.action(ctx => ctx.get(parserCtx)(candidate));
-      if (!matchesRichDocument(parsed, doc.copy(Fragment.from(node)))) return;
+      if (!matchesRichDocument(this.parseRich(candidate), doc.copy(Fragment.from(node)))) return;
     } catch { return; }
     const delta = candidate.length - source.text.length, { ranges } = this.blockIndex, { draft } = this;
     ranges[block].to += delta;
@@ -997,7 +996,17 @@ export class MarkdownSurface {
     return text;
   }
 
-  private parseRich(text: string): RichNode { return this.crepe!.editor.action(ctx => ctx.get(parserCtx)(text)); }
+  /** Milkdown's parser keeps the nodes it has open when it fails, e.g. at a reference link, and puts the
+   * next document inside of them. Further runs close them one by one. */
+  private parseRich(text: string): RichNode {
+    return this.crepe!.editor.action(ctx => {
+      const parse = ctx.get(parserCtx);
+      try { return parse(text); } catch (error) {
+        for (let depth = 0; depth < 100; depth++) try { parse(''); break; } catch { /* Not the last one. */ }
+        throw error;
+      }
+    });
+  }
 
   /** Whether a block comes back from its own fresh Markdown, with a paragraph after it. */
   private readsBack(block: RichNode): boolean {
@@ -1015,6 +1024,7 @@ export class MarkdownSurface {
     const options: PreserveOptions = {
       numberInsertedListItems: this.numberListEnter, lineEnding: this.richDefaultNewline, finalLineEnding: this.finalLineEnding,
     };
+    // Characters used as marks in one of the two documents turn the draft off for both.
     for (const either of [this.richSnapshot, doc]) if (either) this.draftedDocument(either);
     const mark = (doc: RichNode) => this.plainDraft ? doc : markEdgeSpaces(doc, this.richOriginDocument)!;
     const after = mark(doc), before = this.richSnapshot && mark(this.richSnapshot);
@@ -1122,6 +1132,11 @@ export class MarkdownSurface {
     return withEmptyParagraphMarks(() => this.inlineRaw!.serialize(() => this.crepe!.editor.action(ctx => ctx.get(serializerCtx)(document))));
   }
 
+  /** Markdown that is rendered as HTML for the clipboard. */
+  private writeCopiedBody(document: RichNode): string {
+    return RESERVED.test(document.textContent) ? this.writeRichBody(document) : writeSpaces(this.writeRichBody(referenceLeads(document)));
+  }
+
   /** The whole editor document, without what the editor adds to the file's own blocks. `before` was published as `source`. */
   private writeWholeBody(document: RichNode, before: RichNode, source: string): string {
     return lastContentIndex(document) < 0 ? '' : this.writeRichBody(withoutCaretParagraph(document, before, source));
@@ -1131,9 +1146,9 @@ export class MarkdownSurface {
     written = this.writeWholeBody(document, this.richSnapshot ? this.draftedDocument(this.richSnapshot) : document, this.draft)): string {
     // The previous save also covers removal of the last newly inserted <br>.
     const { body: previousBody, prefix } = splitFrontmatter(input);
-    const serialized = preserveRenderedSource(previousBody, preserveTableSource(previousBody, written));
+    const serialized = preserveRenderedSource(previousBody, preserveTableSource(previousBody, written), true);
     const originBody = splitFrontmatter(origin).body;
-    const body = preserveRenderedSource(originBody, preserveEmptyListSource(originBody, preserveTableSource(originBody, serialized)));
+    const body = preserveRenderedSource(originBody, preserveEmptyListSource(originBody, preserveTableSource(originBody, serialized)), true);
     const separator = prefix && prefix !== '\uFEFF' && !/[\r\n]$/.test(prefix) && body ? '\n\n' : '';
     return prefix + separator + body;
   }
@@ -1162,7 +1177,7 @@ export class MarkdownSurface {
     const parts = splitFrontmatter(next);
     let parsed: RichNode;
     try {
-      parsed = this.crepe.editor.action(ctx => ctx.get(parserCtx)(parts.body));
+      parsed = this.parseRich(parts.body);
       if (!hasEquivalentMarkdownStructure(next, this.serializeRichDocument(parsed, next, next, this.writeWholeBody(parsed, parsed, next)))) return { ok: false, message: '替换后的结构无法可靠显示，未执行。请在源码模式进行这次替换。' };
     } catch { return { ok: false, message: '替换后的结构无法可靠显示，未执行。' }; }
     const view = this.richView(), old = view.state.doc, oldVersion = String(old.attrs.croquillSourceVersion || '');
@@ -1349,8 +1364,8 @@ export class MarkdownSurface {
         props: {
           handleDOMEvents: {
             keydown: (view, event) => this.handleOrderedListEnter(view, event, () => this.handleListIndentKey(view, event) || this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleShiftEnterSplit(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event)),
-            copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
-            cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
+            copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeCopiedBody(doc), this.raw),
+            cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeCopiedBody(doc), this.raw),
             paste: (view, event) => {
               if (view.composing || !view.editable || !event.clipboardData) return false;
               if (event.target instanceof Element && event.target.closest('textarea, input, .cm-editor, .croquill-html-source')) return false;
