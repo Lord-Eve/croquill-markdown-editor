@@ -45,7 +45,10 @@ export class RichSearchPainter {
       if (block.breakTag && rich[richIndex]?.node.firstChild?.type.name !== 'hardbreak') richIndex = firstEmpty;
       const target = rich[richIndex++]; if (!target) return;
       const dom = view.nodeDOM(target.position); if (!(dom instanceof HTMLElement)) return;
-      while (matchIndex < matches.length && matches[matchIndex].from < block.from) matchIndex++;
+      // Spaces at the start of a paragraph are in front of its source range.
+      const lead = target.node.isTextblock ? /^[ \t]*/.exec(target.node.textContent)![0] : '';
+      const from = lead && source.endsWith(lead, block.from) ? block.from - lead.length : block.from;
+      while (matchIndex < matches.length && matches[matchIndex].from < from) matchIndex++;
       const indices: number[] = [];
       while (matchIndex < matches.length && matches[matchIndex].from < block.to) indices.push(matchIndex++);
       if (!indices.length) return;
@@ -75,13 +78,26 @@ export class RichSearchPainter {
       const group = parent.closest('p,h1,h2,h3,h4,h5,h6,pre,dt,.cm-line') || element;
       if (!groups.has(group)) groups.set(group, []); groups.get(group)!.push(node);
     }
+    // A space that had to be written as `&#x20;` is not a space in the source.
+    const withoutReferences = (node: Text) => {
+      if (!/^[ \t]|[ \t]$/.test(node.data)) return node.data;
+      const pos = view.state.doc.resolve(view.posAtDOM(node, 0));
+      let text = node.data;
+      for (const segment of segmentsAt(pos) ?? []) {
+        const at = segment.pmFrom - pos.parentOffset;
+        if (segment.kind === 'gap' && at >= 0 && at < text.length && /^&#x(?:20|9);$/.test(source.slice(segment.rawFrom, segment.rawTo))) {
+          text = text.slice(0, at) + '\0' + text.slice(at + 1);
+        }
+      }
+      return text;
+    };
     const ranges: Range[] = [];
     for (const nodes of groups.values()) {
       // A rendered break occupies a DOM node even when its source is CRLF,
       // a backslash + newline, or a literal <br>. Never join its adjacent words.
       let breaks: Map<number, string> | undefined;
       const parts = nodes.map(node => {
-        if (node instanceof Text) return node.data;
+        if (node instanceof Text) return withoutReferences(node);
         const pos = view.state.doc.resolve(view.posAtDOM(node, 0, -1));
         if (pos.nodeAfter?.type.name !== 'hardbreak') return '\n';
         if (!breaks) {

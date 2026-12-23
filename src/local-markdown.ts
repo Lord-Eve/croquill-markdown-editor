@@ -5,6 +5,7 @@ import type { StandIns } from './draft-source';
 import { isBareHtmlBreak, parseMarkdownAst, preservedMarkdownBlocks, splitFrontmatter, markdownNodeSignature } from './fidelity';
 import { caretParagraph, isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { hasPlainExtension } from './rendered-source';
+import { isUntouched } from './rich-match';
 import { matchesRichDocument, tailAfter, type PreserveOptions } from './untouched-source';
 
 interface BlockRange { from: number; to: number; blocked: boolean; origin: string | null }
@@ -22,8 +23,8 @@ let lastChange: ChangedBlocks | undefined;
 export function changedBlocks(before: RichNode, after: RichNode): ChangedBlocks {
   if (lastChange?.before === before && lastChange.after === after) return lastChange;
   let first = 0, oldEnd = before.childCount, newEnd = after.childCount;
-  while (first < oldEnd && first < newEnd && before.child(first) === after.child(first)) first++;
-  while (first < oldEnd && first < newEnd && before.child(oldEnd - 1) === after.child(newEnd - 1)) { oldEnd--; newEnd--; }
+  while (first < oldEnd && first < newEnd && isUntouched(before.child(first), after.child(first))) first++;
+  while (first < oldEnd && first < newEnd && isUntouched(before.child(oldEnd - 1), after.child(newEnd - 1))) { oldEnd--; newEnd--; }
   return lastChange = { before, after, first, oldEnd, newEnd };
 }
 
@@ -159,8 +160,11 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   if (first === oldEnd || first === newEnd || (index.metadata && first === 0)) return null;
   // The editor's own paragraph for the caret at the end is not part of the file.
   if (oldEnd === before.childCount && (takesCaretParagraph(before) || takesCaretParagraph(after))) return null;
-  const left = Math.max(0, first - 1), right = Math.min(ranges.length, oldEnd + 1);
+  let left = Math.max(0, first - 1), right = Math.min(ranges.length, oldEnd + 1);
   if (ranges.slice(left, right).some(range => range.blocked)) return null;
+  // Blank lines alone do not keep two lists apart. The window goes on to the next block with content.
+  while (left > 0 && isEmptyRichParagraph(before.child(left)) && !ranges[left - 1].blocked) left--;
+  while (right > oldEnd && right < ranges.length && isEmptyRichParagraph(before.child(right - 1)) && !ranges[right].blocked) right++;
   const oldDoc = fragment(before, first, oldEnd), newDoc = fragment(after, first, newEnd);
   for (const doc of [oldDoc, newDoc]) for (let i = 0; i < doc.childCount; i++) {
     const block = doc.child(i);
@@ -174,10 +178,9 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   if (oldEnd - first > 1 && ranges.slice(first, oldEnd).some((r, i) =>
     before.child(first + i).type.name !== 'paragraph' && r.origin !== raw.slice(r.from, r.to))) return null;
   let origin = oldEnd === first + 1 ? ranges[first].origin : old;
-  // Newly split or replaced blocks can lack an opening counterpart. For plain
-  // prose none of the opening-source restorers apply to the new Markdown.
-  if (origin === null && newDoc.content.content.every(block => isEmptyRichParagraph(block) || block.type.name === 'paragraph' &&
-      block.childCount === 1 && block.firstChild!.isText && /^[\p{L}\p{N} \uFDD0-\uFDD4。，！？、]+$/u.test(block.textContent))) origin = '';
+  // Newly split or replaced blocks can lack an opening counterpart. The text of a paragraph or a
+  // heading is its own source, so none of the opening-source restorers apply to it.
+  if (origin === null && newDoc.content.content.every(block => ['paragraph', 'heading'].includes(block.type.name))) origin = '';
   if (origin === null || splitFrontmatter(old).prefix || splitFrontmatter(origin).prefix) return null;
   // Spaces on a blank line go away with the paragraph they stand for.
   let written = writer.serialize(oldDoc, newDoc, /[^ \t\r\n]/.test(old) ? old : '', origin, index.plainExtension);

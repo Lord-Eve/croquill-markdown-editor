@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { escapeCellPipes, guardLineStart, inlineMarkers, inlineSourceText, inlineSyntaxSpans } from '../src/inline-source';
+import { escapeCellPipes, guardHeadingEnd, guardLineStart, inlineMarkers, inlineSourceText, inlineSyntaxSpans } from '../src/inline-source';
 
 const show = (run: string) => inlineSyntaxSpans(run).map(span => `${span.kind}:${run.slice(span.from, span.innerFrom)}|${run.slice(span.innerFrom, span.innerTo)}|${run.slice(span.innerTo, span.to)}`);
 
@@ -166,11 +166,49 @@ describe('writing source text', () => {
     expect(guard('<me@q.com>')).toBe('<me@q.com>');
     expect(guard('<3 爱')).toBe('<3 爱');
     expect(guard('[标签]: 链接')).toBe('\\[标签]: 链接');
-    expect(guard('  缩进')).toBe('&#x20; 缩进');
+    expect(guard('  缩进')).toBe('  缩进');
     expect(guard('===', false)).toBe('\\===');
     expect(guard('===')).toBe('===');
     expect(guard('--- | ---', false)).toBe('\\--- | ---');
     expect(guard('普通文字 # 不在行首')).toBe('普通文字 # 不在行首');
+  });
+
+  it('keeps spaces in front of a line and protects the text behind them', () => {
+    const guard = (line: string, first = true) => guardLineStart(line, line, first);
+    for (const spaces of [' ', '  ', '   ']) {
+      expect(guard(spaces + '甲')).toBe(spaces + '甲');
+      expect(guard(spaces + '# 甲')).toBe(spaces + '\\# 甲');
+      expect(guard(spaces + '- 甲')).toBe(spaces + '\\- 甲');
+      expect(guard(spaces + '> 甲')).toBe(spaces + '\\> 甲');
+      expect(guard(spaces + '---')).toBe(spaces + '\\---');
+      expect(guard(spaces + '1) 甲')).toBe(spaces + '1\\) 甲');
+      expect(guard(spaces + '===', false)).toBe(spaces + '\\===');
+    }
+    // Four spaces or a tab make a code block. Behind a reference nothing starts a block.
+    expect(guard('    甲')).toBe('&#x20;   甲');
+    expect(guard('      甲')).toBe('&#x20;     甲');
+    expect(guard('    # 甲')).toBe('&#x20;   # 甲');
+    expect(guard('\t甲')).toBe('&#x9;甲');
+    expect(guard(' \t甲')).toBe('&#x20;\t甲');
+    // Any other blank character is text.
+    expect(guard('　　甲')).toBe('　　甲');
+    expect(guard('　# 甲')).toBe('　# 甲');
+    expect(guard('\u00a0甲')).toBe('\u00a0甲');
+    expect(guard(' 　甲')).toBe(' 　甲');
+  });
+
+  it('protects dollar signs that would open a formula block and a number sign that would close a heading', () => {
+    const guard = (line: string) => guardLineStart(line, line, true);
+    expect(guard('$$')).toBe('\\$$');
+    expect(guard('$$ 甲')).toBe('\\$$ 甲');
+    expect(guard('$$x$$')).toBe('$$x$$');
+    expect(guard('$5')).toBe('$5');
+    expect(guardHeadingEnd('甲 #')).toBe('甲 \\#');
+    expect(guardHeadingEnd('甲 ##  ')).toBe('甲 \\##  ');
+    expect(guardHeadingEnd('#')).toBe('\\#');
+    expect(guardHeadingEnd('甲#')).toBe('甲#');
+    expect(guardHeadingEnd('甲　#')).toBe('甲　#');
+    expect(guardHeadingEnd('甲 \\#')).toBe('甲 \\#');
   });
 
   it('escapes unescaped pipes in a table cell', () => {

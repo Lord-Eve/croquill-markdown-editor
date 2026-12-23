@@ -24,6 +24,10 @@ export function sameDocument(a: RichNode, b: RichNode): boolean {
   return true;
 }
 
+/** Whether an edit left a block alone. A heading gets a new ID when another one with the same text changes. */
+export const isUntouched = (before: RichNode, after: RichNode): boolean => before === after ||
+  before.type.name === 'heading' && before.type === after.type && before.attrs.level === after.attrs.level && before.content.eq(after.content);
+
 const isBreak = (node: RichNode | undefined) => node?.type.name === 'hardbreak';
 const isNewline = (node: RichNode | undefined) => isBreak(node) && !node!.attrs.croquillHtmlBreak;
 

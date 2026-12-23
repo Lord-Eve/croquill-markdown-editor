@@ -204,8 +204,10 @@ function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, seri
     if (!plainExtension && !blockSpans(block).some(span => span.html && span.from <= from && to <= span.to)) return false;
     const insert = next.textBetween(from, end.b + overlap, '\n', INLINE_OBJECT);
     if (/[\r\n]/.test(insert) || insert.includes(INLINE_OBJECT)) return false;
-    const segment = segmentsAt(before.resolve(pos + 1))?.find(segment =>
-      segment.kind === 'exact' && segment.pmFrom <= from && to <= segment.pmTo);
+    const segments = segmentsAt(before.resolve(pos + 1));
+    // A backslash that only protects a line may not be needed any more.
+    if (segments?.some(segment => segment.pmFrom === segment.pmTo)) return false;
+    const segment = segments?.find(segment => segment.kind === 'exact' && segment.pmFrom <= from && to <= segment.pmTo);
     if (!segment) return false;
     changes.push({ from: segment.rawFrom + from - segment.pmFrom, to: segment.rawFrom + to - segment.pmFrom, insert });
     return true;

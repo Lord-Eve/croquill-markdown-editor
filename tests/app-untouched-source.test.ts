@@ -301,4 +301,210 @@ describe('untouched source through the real app', () => {
     }
     expect(failures).toEqual([]);
   }), 120000);
+
+  // Section 4 A 6: blocks that were not right the last time do not take the others along later either.
+  it.concurrent.each([
+    ['甲\n\n乙\n', '甲', ' ', '乙', '甲 \n\n乙丁\n'],
+    ['甲 <kbd>K</kbd>\n\n丙\n', '<kb', 'x', '丙', '甲 <kbxd>K</kbd>\n\n丙丁\n'],
+  ])('keeps the rest while another block is edited: %j after %j', (original, first, key, second, expected) => withApp(async app => {
+    await app.open(between(original));
+    await app.place({ after: first });
+    await app.press(key);
+    await app.idle();
+    await app.place({ after: second });
+    await app.press('丁');
+    expect((await app.state()).text).toBe(between(expected));
+  }), 30000);
+
+  it('finds the opened text again when an undone list shows other numbers', () => withApp(async app => {
+    const original = '+ 单项\n\n1) 一\n2) 二\n', { keyboard } = app.page;
+    await app.open(original);
+    await app.place({ after: '一' });
+    await keyboard.press('Shift+Enter');
+    await keyboard.press('Enter');
+    await keyboard.insertText('文');
+    await app.idle();
+    expect((await app.undo()).text).toBe(original);
+  }), 30000);
+
+  // Section 4 C 5.
+  it.concurrent.each([
+    '* 甲\n* \n  * 子\n',
+    '1. 甲\n2. \n   - 子\n3. 乙\n',
+    '- 甲\n- \n  > 引\n- 乙\n',
+    '- 甲\n- \n  ```\n  码\n  ```\n',
+    '- 甲\n- \n  | a |\n  | - |\n  | 1 |\n',
+    '1. ```bash\n   npm i\n   ```\n2. 乙\n',
+    '- > 引\n- 乙\n',
+    '- - 子\n',
+    '- | a |\n  | - |\n  | 1 |\n',
+    '- $$\n  x\n  $$\n',
+    '- ***\n- 乙\n',
+    '- <!-- 注 -->\n  - 子\n',
+    '- 甲\n\n- \n  - 子\n\n- 乙\n',
+    '> - 甲\n> - \n>   - 子\n',
+    '[^1]: 注\n\n    - 甲\n    - \n      - 子\n\n见[^1]\n',
+  ])('opens list items that do not start with text for editing: %j', source => withApp(async app => {
+    await app.open(source + '\n尾\n');
+    const opened = () => app.page.evaluate(() => {
+      const { surface } = (window as any).fileApp;
+      return { mode: surface.mode, reason: surface.getSafetyReason(), notice: surface.getRichNotice(), text: surface.getMarkdown() };
+    });
+    expect(await opened()).toEqual({ mode: 'rich', reason: null, notice: null, text: source + '\n尾\n' });
+    await app.place({ after: '尾' });
+    await app.press('字');
+    expect((await app.state()).text).toBe(source + '\n尾字\n');
+    // Without a paragraph after it, too.
+    await app.page.evaluate(source => (window as any).fileApp.surface.load(source), source);
+    expect(await opened()).toEqual({ mode: 'rich', reason: null, notice: null, text: source });
+  }), 30000);
+
+  // Section 4 D 4.
+  const paste = (page: Page, content: Record<string, string>) => page.evaluate(content => {
+    const data = new DataTransfer();
+    for (const [name, value] of Object.entries(content)) data.setData(name, value);
+    document.querySelector('#rich-root .ProseMirror')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, content);
+  it('keeps the table whole when two lines are pasted into a cell', () => withApp(async app => {
+    const original = '| a | b |\n| - | - |\n| 一 | 二 |\n';
+    await app.open(between(original));
+    await app.place({ after: '二' });
+    await paste(app.page, { 'text/plain': '甲\n乙' });
+    const { text } = await app.state(), expected = between(original.replace('二', '二甲<br />乙'));
+    expect(text).toBe(expected);
+    await app.reopens(expected);
+    expect((await app.undo()).text).toBe(between(original));
+  }), 30000);
+
+  // Section 4 E 2.
+  const switchMode = (page: Page, mode: string) => page.evaluate(mode => (window as any).fileApp.surface.setMode(mode), mode);
+  const sourceCaret = (page: Page) => page.evaluate(() => {
+    const { surface } = (window as any).fileApp, { head } = surface.source.state.selection.main, line = surface.source.state.doc.lineAt(head);
+    return { line: line.number, text: line.text, column: head - line.from };
+  });
+  it.concurrent.each([
+    ['甲\n', { after: '甲' }, [' '], { line: 1, text: '甲 ', column: 2 }],
+    ['甲\n', { before: '甲' }, [' '], { line: 1, text: ' 甲', column: 1 }],
+    ['甲\n', { before: '甲' }, [' ', ' ', ' ', ' '], { line: 1, text: '&#x20;   甲', column: 9 }],
+    ['甲\n', { before: '甲' }, [' ', '#'], { line: 1, text: ' #甲', column: 2 }],
+    ['甲乙\n丙\n', { after: '乙' }, [' ', ' '], { line: 1, text: '甲乙 &#x20;', column: 9 }],
+    ['# 甲 ##\n', { after: '甲' }, [' '], { line: 1, text: '# 甲  ##', column: 4 }],
+    ['* 甲\n* 乙\n', { after: '甲' }, [' '], { line: 1, text: '* 甲 ', column: 4 }],
+    ['> 甲\n> 乙\n', { after: '乙' }, [' ', ' '], { line: 2, text: '> 乙  ', column: 5 }],
+    ['- 甲\n  - 子\n', { after: '甲' }, ['Enter'], { line: 2, text: '- ', column: 2 }],
+  ] as [string, Place, string[], object][])('keeps the caret behind typed spaces across modes: %j at %j with %j', (original, where, keys, caret) => withApp(async app => {
+    await app.open(original);
+    await app.place(where);
+    for (const key of keys) await app.press(key);
+    const { pos, text } = await app.state();
+    await switchMode(app.page, 'source');
+    expect(await sourceCaret(app.page)).toEqual(caret);
+    await switchMode(app.page, 'rich');
+    expect(await app.state()).toEqual({ pos, text });
+    // Moved in the source first, so the way back is not just the kept selection.
+    await switchMode(app.page, 'source');
+    await app.page.evaluate(() => (window as any).fileApp.surface.source.dispatch({ selection: { anchor: 0 } }));
+    await app.page.evaluate(({ line, column }: any) => {
+      const { source } = (window as any).fileApp.surface;
+      source.dispatch({ selection: { anchor: source.state.doc.line(line).from + column } });
+    }, caret);
+    await switchMode(app.page, 'rich');
+    expect((await app.state()).pos).toBe(pos);
+  }), 30000);
+
+  it('goes on typing behind a space in the source', () => withApp(async app => {
+    await app.open('甲\n');
+    await app.place({ after: '甲' });
+    await app.press(' ');
+    await switchMode(app.page, 'source');
+    await app.page.keyboard.insertText('乙');
+    expect(await app.text()).toBe('甲 乙\n');
+    await switchMode(app.page, 'rich');
+    expect(await app.text()).toBe('甲 乙\n');
+  }), 30000);
+
+  // Section 4 E 4.
+  it('finds, paints and replaces text next to spaces at the edges of a line', () => withApp(async app => {
+    const { page } = app;
+    await app.open('甲字\n\n字乙\n\n丙字\n\n丁\n字戊\n\n# 己字\n');
+    for (const [where, keys] of [
+      [{ after: '甲字' }, [' ']], [{ before: '字乙' }, [' ', ' ']], [{ before: '丙字' }, [' ', ' ', ' ', ' ']],
+      [{ before: '字戊' }, [' ']], [{ before: '己字' }, [' ']], [{ after: '己字' }, [' ']],
+    ] as [Place, string[]][]) {
+      await app.place(where);
+      for (const key of keys) await app.press(key);
+    }
+    const { text } = await app.state();
+    expect(text).toBe('甲字 \n\n  字乙\n\n&#x20;   丙字\n\n丁\n 字戊\n\n#  己字 \n');
+    const painted = () => page.evaluate(() => [...CSS.highlights.entries()].filter(([name]) => name.startsWith('croquill-search-') && !name.endsWith('current'))
+      .flatMap(([, highlight]) => [...highlight].map((range: any) => {
+        const { startContainer } = range, block = (startContainer.closest ? startContainer : startContainer.parentElement).closest('p,h1');
+        const before = document.createRange(); before.setStart(block, 0); before.setEnd(range.startContainer, range.startOffset);
+        return [block.textContent, before.toString().length, range.toString()];
+      })));
+    await page.keyboard.press('Control+h');
+    await page.getByLabel('查找内容').fill('字');
+    expect(await painted()).toEqual([['甲字 ', 1, '字'], ['  字乙', 2, '字'], ['    丙字', 5, '字'], ['丁 字戊', 2, '字'], [' 己字 ', 2, '字']]);
+    // A space that had to be written as a reference is no space in the source. (The one behind the
+    // `#` of the heading is not on screen, so the matches of the heading are left out here.)
+    await page.getByLabel('查找内容').fill(' ');
+    expect((await painted()).slice(0, 7)).toEqual([
+      ['甲字 ', 2, ' '], ['  字乙', 0, ' '], ['  字乙', 1, ' '], ['    丙字', 1, ' '], ['    丙字', 2, ' '], ['    丙字', 3, ' '], ['丁 字戊', 1, ' '],
+    ]);
+    await page.getByLabel('查找内容').fill('字');
+    await page.getByLabel('替换为').fill('文');
+    await page.getByRole('button', { name: '全部替换' }).click();
+    expect(await app.text()).toBe(text.replaceAll('字', '文'));
+    expect(await page.evaluate(() => (window as any).fileApp.surface.getOutline())).toEqual([{ level: 1, text: '己文', line: 10 }]);
+  }), 40000);
+
+  it('exports and copies lines with spaces at their edges', () => withApp(async app => {
+    const { page } = app;
+    await app.open('甲\n\n乙\n丙\n\n- 丁\n');
+    for (const where of [{ after: '甲' }, { before: '丙' }, { before: '丁' }] as Place[]) { await app.place(where); await app.press(' '); }
+    const { text } = await app.state();
+    expect(text).toBe('甲 \n\n乙\n 丙\n\n-  丁\n');
+    const html = await page.evaluate(async () => {
+      const { exportDocument } = await (new Function('p', 'return import(p)'))('/src/export-document.ts');
+      const file: string = await exportDocument((window as any).fileApp.surface.getMarkdown(), '导出', 'light', 'html', async () => '');
+      return new DOMParser().parseFromString(file, 'text/html').querySelector('#write')!.innerHTML.replace(/\s+/g, ' ');
+    });
+    expect(html).toContain('<p>甲</p>');
+    expect(html).toContain('丁');
+    await page.keyboard.press('Control+a');
+    const plain = await page.evaluate(() => {
+      const data = new DataTransfer();
+      document.querySelector('#rich-root .ProseMirror')!.dispatchEvent(new ClipboardEvent('copy', { clipboardData: data, bubbles: true, cancelable: true }));
+      return data.getData('text/plain');
+    });
+    expect(plain).toBe('甲 \n\n乙\n 丙\n\n-  丁\n');
+  }), 30000);
+
+  // Section 4 G.
+  it('leaves a composition behind a space alone until it ends', () => withApp(async app => {
+    const { page } = app, original = between('甲\n');
+    await app.open(original);
+    await app.place({ after: '甲' });
+    await app.press(' ');
+    expect((await app.state()).text).toBe(between('甲 \n'));
+    await page.evaluate(() => {
+      const h = (window as any).fileApp, { surface } = h, publish = surface.options.onChange;
+      h.published = [];
+      surface.options.onChange = (value: string) => { h.published.push(value); publish(value); };
+    });
+    const cdp = await page.context().newCDPSession(page);
+    for (const letters of ['b', 'bi', 'bing']) await cdp.send('Input.imeSetComposition', { text: letters, selectionStart: letters.length, selectionEnd: letters.length });
+    // The idle writer comes round more than once and waits each time.
+    await page.evaluate(async () => {
+      const { surface } = (window as any).fileApp;
+      for (let round = 0, timer = surface.richTimer; round < 2;) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (surface.richTimer !== timer) { timer = surface.richTimer; round++; }
+      }
+    });
+    expect(await page.evaluate(() => { const h = (window as any).fileApp; return { composing: h.surface.richView().composing, published: h.published, raw: h.surface.raw }; }))
+      .toEqual({ composing: true, published: [], raw: between('甲 \n') });
+    await cdp.send('Input.insertText', { text: '丙' });
+    expect((await app.state()).text).toBe(between('甲 丙\n'));
+  }), 30000);
 });

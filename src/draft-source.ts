@@ -137,16 +137,20 @@ export class StandIns {
   }
 
   /** To the parser an empty item right below an indented code block is text. Give the lists that start
-   * with one there a `<br />` in it, so the code block can stay as it is. Whether there are any. */
+   * with one there, also inside a quote, a `<br />` in it, so the code block can stay as it is. Whether
+   * there are any. */
   tagItemsBelowCode(doc: RichNode): boolean {
     let above: RichNode | undefined, found = false;
+    const tagged = (node: RichNode): RichNode | null => {
+      const { name } = node.type, first = node.firstChild;
+      const next = !first ? null : name === 'list_item' ? isEmptyRichParagraph(first) ? first.copy(Fragment.from(
+        node.type.schema.nodes.hardbreak.create({ croquillHtmlBreak: '<br />' }))) : null :
+        ['blockquote', 'bullet_list', 'ordered_list'].includes(name) ? tagged(first) : null;
+      return next && node.copy(node.content.replaceChild(0, next));
+    };
     doc.forEach(block => {
-      const item = block.firstChild, first = item?.firstChild;
-      if (above?.type.name === 'code_block' && item?.type.name === 'list_item' && isEmptyRichParagraph(first) && !this.blocks.has(block)) {
-        const line = first!.copy(Fragment.from(block.type.schema.nodes.hardbreak.create({ croquillHtmlBreak: '<br />' })));
-        this.blocks.set(block, { node: block.copy(block.content.replaceChild(0, item.copy(item.content.replaceChild(0, line)))) });
-        found = true;
-      }
+      const node = above?.type.name === 'code_block' && !this.blocks.has(block) ? tagged(block) : null;
+      if (node) { this.blocks.set(block, { node }); found = true; }
       if (!isEmptyRichParagraph(block)) above = block;
     });
     return found;

@@ -6,6 +6,7 @@ import { hasEquivalentMarkdownStructure, markdownNodeSignature, parseMarkdownAst
 import { guardLineStart, headingContentRange } from './inline-source';
 import { insertedItemNumbers, numberLike, orderedMarker } from './list-enter';
 import { preservedBlocksOf } from './preserved-blocks';
+import { isUntouched } from './rich-match';
 export { matchesRichDocument } from './rich-match';
 
 interface SourceNode {
@@ -461,6 +462,39 @@ function needsBlankLine(above: SourceNode, list: SourceNode, text: string): bool
   return last.type === 'paragraph' && !!last.children?.length;
 }
 
+/** Whether a block right below another one, without a blank line, can become part of it or change what
+ * it is. `spellings` are the ways its source can start here. */
+function joinsAbove(above: SourceNode, below: SourceNode, spellings: string[]): boolean {
+  if (['heading', 'thematicBreak', 'code', 'math'].includes(above.type)) return false;
+  if (['html', 'croquillRawBlock', 'definition'].includes(above.type)) return true;
+  switch (below.type) {
+    case 'heading': return spellings.some(text => !text.startsWith('#')); // Underlined.
+    case 'thematicBreak': return spellings.some(text => text.startsWith('-')); // It would underline the text above.
+    case 'code': return spellings.some(text => !/^(?:\x60{3}|~{3})/.test(text)); // Indented.
+    case 'table': return above.type !== 'paragraph';
+    case 'blockquote': return above.type === 'blockquote';
+    case 'list': case 'math': return false;
+    default: return true;
+  }
+}
+
+/** The columns that the spaces and tabs at the start of a text take. */
+const columnsOf = (text: string) => [.../^[ \t]*/.exec(text)![0]].reduce((column, char) => char === '\t' ? column - column % 4 + 4 : column + 1, 0);
+
+/** A block below a list belongs to its last item when it is indented as far as the text of that item.
+ * More spaces after the marker of the item keep a block with `columns` of indentation out of it. */
+function indentPast(list: string, columns: number): string {
+  const item = parseMarkdownAst(list).children.at(-1) as SourceNode | undefined, last = item?.type === 'list' ? item.children!.at(-1)! : undefined;
+  if (!last) return list;
+  const from = start(last), column = from - Math.max(list.lastIndexOf('\n', from - 1), list.lastIndexOf('\r', from - 1)) - 1;
+  const [head, marker, spaces] = /^([-*+]|\d{1,9}[.)])( {1,4})(?=[^ \t\r\n])/.exec(list.slice(from)) ?? [];
+  if (!head) return list;
+  const missing = columns + 1 - column - head.length, pad = ' '.repeat(Math.max(0, missing)), text = ' '.repeat(column + head.length);
+  if (!pad || spaces.length + missing > 4) return list;
+  const lines = list.slice(from + head.length).split(/(\r\n|\r|\n)/);
+  return list.slice(0, from) + marker + spaces + pad + lines.map((line, i) => i && line.startsWith(text) ? pad + line : line).join('');
+}
+
 /** The top-level blocks as the editor has them. A protected block across blank lines, such as
  * `<details>`, is one block there and several nodes here. */
 function editorBlocks(tree: SourceNode, body: string): SourceNode {
@@ -514,12 +548,14 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     return result + body.slice(done, end(list));
   };
 
-  let wholeBlocksOnly = false, recheckBlankLines = false, reach = 0;
+  let wholeBlocksOnly = false, recheckBlankLines = false;
+  /** How many of the untouched blocks above and below a change are written anew, too. */
+  let reach = { above: 0, below: 0 };
   /** `mark` is the marker character for the items of a list. */
   function render(a: SourceNode, b: SourceNode, oldRich?: RichNode, newRich?: RichNode, quoteDepth = 0, mark?: string): string {
     const raw = slice(old.body, a), listMark = a.type === 'list' && a.ordered === b.ordered ? mark ?? markerCharacter(raw) : undefined;
     const written = () => listMark ? fresh(b, withMark(b, next.body, listMark)) : fresh(b);
-    const same = oldRich && oldRich === newRich || a.type === b.type && a.type !== 'root' && !(wholeBlocksOnly && oldRich && newRich) &&
+    const same = oldRich && newRich && isUntouched(oldRich, newRich) || a.type === b.type && a.type !== 'root' && !(wholeBlocksOnly && oldRich && newRich) &&
       markdownNodeSignature(a, old.body) === markdownNodeSignature(b, next.body) && sameSource(a, b, old.body, next.body);
     if (same) return mark && a.type === 'list' ? withMark(a, old.body, mark) : raw;
     if (a.type !== b.type) return fresh(b);
@@ -580,7 +616,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     if (!sequence && left.length !== right.length) {
       // Keep the fences of a heading or the padding and pipes of a table cell.
       if (['heading', 'tableCell'].includes(a.type)) return old.body.slice(start(a), start(left[0])) +
-        next.body.slice(start(right[0]), end(right.at(-1)!)) + old.body.slice(end(left.at(-1)!), end(a));
+        fresh(b, next.body.slice(start(right[0]), end(right.at(-1)!))) + old.body.slice(end(left.at(-1)!), end(a));
       return fresh(b);
     }
     const indent = (i: number) => a.type === 'root' ?
@@ -613,13 +649,26 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       return oldTitled && at === 0 || !blank.old[at + 1] && newlines(gap(at + 1)) > 3;
     };
     const blankLine = (prefix: string) => eol + prefix.replace(/[ \t]+$/, '');
+    const kept = (i: number) => map[i] !== undefined && (aligned ? isUntouched(oldBlocks[map[i]!], newBlocks[i]) : oldSigs[map[i]!] === nextSigs[i]);
+    /** Two untouched blocks that were next to each other keep all that is between them. */
+    const keptPair = (i: number) => !!map[i] && map[i - 1] === map[i]! - 1 && kept(i - 1) && kept(i);
+    /** Whether old block `map[i]` was right below another kind of block, and has to stay a block of its own. */
+    const joins = (i: number) => {
+      const at = map[i]!;
+      return !(left[at - 1].type === right[i - 1].type && left[at].type === right[i].type) &&
+        joinsAbove(right[i - 1], right[i], [slice(old.body, left[at]), slice(next.body, right[i])]);
+    };
     /** An empty paragraph is a blank line of its own, so both its neighbours need a blank line too.
-     * Tight neighbours such as a heading and the paragraph right below it get one. */
+     * Tight neighbours such as a heading and the paragraph right below it get one, also when the heading
+     * is a paragraph now. */
     const keptGap = (i: number) => {
-      if (map[i - 1] !== map[i]! - 1 && ownsGap(map[i]! - 1)) return insertedGap(i, right[i - 1], right[i]);
-      const text = gap(map[i]!), missing = 2 - newlines(text), beside = blank && (blank.next[i] || blank.next[i - 1]) && !(titled && i === 1);
-      if (missing <= 0 || !beside && !needsBlankLine(right[i - 1], right[i], next.body)) return text;
-      return blankLine(markers(i) ?? '>').repeat(missing) + text;
+      const at = map[i]!;
+      if (keptPair(i)) return gap(at);
+      if (map[i - 1] !== at - 1 && ownsGap(at - 1)) return insertedGap(i, right[i - 1], right[i]);
+      const text = gap(at), missing = 2 - newlines(text);
+      if (missing <= 0 || !flow) return text;
+      const beside = !(titled && i === 1) && (blank!.next[i] || blank!.next[i - 1] || recheckBlankLines || joins(i));
+      return beside || needsBlankLine(right[i - 1], right[i], next.body) ? blankLine(markers(i) ?? '>').repeat(missing) + text : text;
     };
     /** The nearest block with content on one side of an old blank line is not the one it was. */
     const newNeighbour = (i: number, step: 1 | -1) => {
@@ -652,13 +701,14 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     };
     const itemGap = (i: number) => {
       const at = map[i], list = right[i];
+      if (keptPair(i)) return gap(at!);
       let text = at ? gap(at) : insertedGap(i, right[i - 1], list);
       // The block is new, or a paragraph was put in front of the item's first block.
       if (!at && newlines(text) < 3) text = (newlines(text) > 1 ? blankLine(itemIndent(0)) : '') + eol + itemIndent(0);
       const parts = text.split(/(\r\n|\r|\n)/), indent = parts.at(-1)!;
       // An empty first sub-item gets a blank line above it. Once that item has text, a tight item
       // (spread false) drops the blank line again.
-      if (needsBlankLine(right[i - 1], list, next.body)) return parts.length < 5 ? blankLine(indent) + text : text;
+      if (needsBlankLine(right[i - 1], list, next.body) || at && joins(i)) return parts.length < 5 ? blankLine(indent) + text : text;
       if (newRich?.type.name !== 'list_item' || newRich.attrs.spread !== false || list.type !== 'list' || parts.length < 5 ||
           parts.slice(2, -1).some((part, k) => k % 2 === 0 && !/^[ \t>]*$/.test(part))) return text;
       return parts[0] + parts[1] + indent;
@@ -674,7 +724,6 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         (map[i] === undefined ? numbering.delimiter : marker.delimiter) + text.slice(marker.length);
       return listMark ? withMarkerCharacter(numbered, listMark) : numbered;
     };
-    const kept = (i: number) => map[i] !== undefined && (aligned ? oldBlocks[map[i]!] === newBlocks[i] : oldSigs[map[i]!] === nextSigs[i]);
     let markAbove: string | null = null;
     /** Another marker for list `i`, when one list right next to it has the same: they would become one.
      * An untouched list only gives way to the one above it. */
@@ -687,7 +736,18 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       markAbove = other ?? mark;
       return other;
     };
-    const anew = a.type === 'root' && reach ? besideChanges() : undefined;
+    /** Whether a changed block can have the spaces its old one had in front of it. In front of the tag that
+     * an empty paragraph can get they would make another block of it. A new list or fenced block is
+     * written for the margin: only its first line would move. */
+    const keepsIndent = (from: SourceNode, to: SourceNode) => !wholeBlocksOnly && (!isEmptyParagraph(to) || isEmptyParagraph(from)) &&
+      (from.type === to.type || !['list', 'code', 'math'].includes(to.type));
+    /** The indentation of the next block with content below `i`, when that block keeps its source. */
+    const indentBelow = (i: number) => {
+      let below = i + 1;
+      while (blank?.next[below]) below++;
+      return kept(below) ? columnsOf(indent(map[below]!) + slice(old.body, left[map[below]!])) : 0;
+    };
+    const anew = a.type === 'root' && (reach.above || reach.below) ? besideChanges() : undefined;
     const outer = indented;
     if (a.type === 'listItem') indented = { from: linePrefix(next.body, start(right[0])), to: itemIndent(0) };
     for (let i = 0; i < right.length; i++) {
@@ -757,16 +817,17 @@ export function preserveUntouchedSource(original: string, serialized: string, be
         continue;
       }
       const template = at ?? (a.type === 'table' || a.type === 'list' ? map[i - 1] ?? 0 : splitList(left, i));
-      // Spaces in front of the tag an empty paragraph can get would make it another block.
-      if (at !== undefined && !(blank?.next[i] && !blank.old[at])) result += indent(at);
+      if (at !== undefined && (kept(i) || keepsIndent(left[at], right[i]))) result += indent(at);
       // Text typed into a blank line of a quote gets the space its neighbours have after the marker.
       if (blank && at !== undefined && blank.old[at] && !blank.next[i] && a.type === 'blockquote') {
         const from = start(left[at]), own = quoteIndent(old.body.slice(lineStart(from), from)), full = markers(i);
         if (full?.startsWith(own)) result += full.slice(own.length);
       }
       const mark = a.type !== 'list' && right[i].type === 'list' ? markApart(i, template) : undefined;
-      result += item(template === undefined ? fresh(right[i], mark && withMark(right[i], next.body, mark)) : render(left[template], right[i],
+      const text = item(template === undefined ? fresh(right[i], mark && withMark(right[i], next.body, mark)) : render(left[template], right[i],
         aligned ? oldBlocks[template] : undefined, aligned ? newBlocks[i] : undefined, nextQuoteDepth, mark), i);
+      const columns = a.type === 'root' && right[i].type === 'list' && !kept(i) ? indentBelow(i) : 0;
+      result += columns ? indentPast(text, columns) : text;
     }
     indented = outer;
     if (a.type === 'root') {
@@ -797,7 +858,8 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       for (let i = 0; i <= right!.length; i++) {
         const above = i ? map[i - 1] : -1, below = i < right!.length ? map[i] : left!.length;
         if (above !== undefined && below === above + 1 && (!i || kept(i - 1)) && (i === right!.length || kept(i))) continue;
-        for (let far = 0; far < reach; far++) for (const j of [i - 1 - far, i + far]) if (kept(j)) beside.add(j);
+        for (let far = 0; far < reach.above; far++) if (kept(i - 1 - far)) beside.add(i - 1 - far);
+        for (let far = 0; far < reach.below; far++) if (kept(i + far)) beside.add(i + far);
       }
       return beside;
     }
@@ -824,22 +886,25 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     return numbers && { numbers, delimiter: markers[0]!.delimiter };
   }
   const tried = new Set<string>();
-  const attempt = () => {
+  const attempt = (blankLines: boolean, whole: boolean) => {
+    recheckBlankLines = blankLines;
+    wholeBlocksOnly = whole;
     const candidate = old.prefix + render(oldRoot, newRoot, before, after);
     if (tried.has(candidate)) return null;
     tried.add(candidate);
     if (candidate === serialized && !candidate.includes(EMPTY_PARAGRAPH_MARK)) return candidate;
     return settleEmptyParagraphs(candidate, serialized, eol, accept);
   };
-  const recheck = () => { recheckBlankLines = true; return attempt(); };
-  const wholeBlocks = () => { wholeBlocksOnly = true; return attempt(); };
+  const attempts = () => attempt(false, false) ?? attempt(true, false) ?? attempt(true, true);
   if (options.scope === 'unchecked') {
     recheckBlankLines = true;
     return settleWritten(old.prefix + render(oldRoot, newRoot, before, after), eol, () => true);
   }
-  if (options.scope !== 'neighbours') return attempt() ?? recheck() ?? wholeBlocks();
-  reach = 1;
-  const beside = recheck() ?? wholeBlocks();
-  reach = 2;
-  return beside ?? attempt();
+  if (options.scope !== 'neighbours') return attempts();
+  for (const [above, below] of [[0, 1], [1, 0], [1, 1], [2, 2]]) {
+    reach = { above, below };
+    const written = attempts();
+    if (written !== null) return written;
+  }
+  return null;
 }
