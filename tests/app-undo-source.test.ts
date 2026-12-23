@@ -33,18 +33,19 @@ describe('undo and redo in the real app', () => {
     else await app.press(key);
     return (await app.state()).text;
   };
-  /** Back and forward again: from each document to each other one at once, then one step after the other. It starts
-   * with the stops `first`, when the fewest documents are known. */
-  const travels = async (app: App, texts: string[], first: number[] = []) => {
-    const last = texts.length - 1, stops = first.concat(last);
-    for (let i = 1; i < last; i++) stops.push(0, i, last, i, last);
+  /** Back and forward again: one step after the other, and with a single stop anywhere on the way. The writer comes to
+   * know more documents with every stop, so what it knows from the edits alone is only seen in the first ones. With
+   * `first` the long ways come first, beginning with these stops. */
+  const travels = async (app: App, texts: string[], first?: number[]) => {
+    const last = texts.length - 1, short: number[] = [], long: number[] = [];
+    for (let i = last - 1; i >= 0; i--) short.push(i);
+    for (let i = 1; i <= last; i++) short.push(i);
+    for (let i = 1; i < last; i++) long.push(0, i, last, i, last);
     let at = last;
-    for (const to of stops) {
-      expect((await app.atOnce(to < at ? 'undo' : 'redo', Math.abs(to - at))).text).toBe(texts[to]);
+    for (const to of first ? [...first, last, ...long, ...short] : [...short, ...long]) {
+      expect(await app.atOnce(to < at ? 'undo' : 'redo', Math.abs(to - at)), `from ${at} to ${to}`).toBe(texts[to]);
       at = to;
     }
-    for (let i = last - 1; i >= 0; i--) expect((await app.undo()).text).toBe(texts[i]);
-    for (let i = 1; i <= last; i++) expect((await app.redo()).text).toBe(texts[i]);
   };
 
   // Two blocks that read the same and are spelled differently. Each one gets its own source back. The first step is
@@ -76,7 +77,7 @@ describe('undo and redo in the real app', () => {
     await app.open(texts[0]);
     const steps: Step[] = [[{ after: '首' }, '二'], [{ after: '尾' }, '一'], [{ after: '中' }, '字', { before: '午' }]];
     for (const [i, step] of steps.entries()) expect(await act(app, step)).toBe(texts[i + 1]);
-    await travels(app, texts);
+    await travels(app, texts, [1]);
   }), 40000);
 
   it('brings a long document back when everything in it was deleted', () => withApp(async app => {
@@ -87,8 +88,8 @@ describe('undo and redo in the real app', () => {
     await app.page.keyboard.press('Control+a');
     await app.press('Delete');
     expect((await app.state()).text).toBe('');
-    expect((await app.atOnce('undo', 2)).text).toBe(text('一', ''));
-    expect((await app.atOnce('redo', 2)).text).toBe('');
+    expect(await app.atOnce('undo', 2)).toBe(text('一', ''));
+    expect(await app.atOnce('redo', 2)).toBe('');
     expect((await app.undo()).text).toBe(text('一', '字'));
   }), 40000);
 
@@ -110,7 +111,7 @@ describe('undo and redo in the real app', () => {
     const moved = await act(app, [{ after: '二' }, 'Shift+Tab']);
     expect(moved).toBe(source.replace('2. 二\n3. 三', '\n二\n\n1. 三'));
     await act(app, [{ before: '首' }, 'Backspace', { after: '甲' }]);
-    const { text } = await app.atOnce('undo', 6);
+    const text = await app.atOnce('undo', 6);
     expect(text.slice(0, text.indexOf('尾'))).toBe('首\n\n|甲|乙|\n|-|-|\n|||\n\n');
     for (const letter of '首甲乙尾一二三') expect(text.split(letter)).toHaveLength(2);
   }), 40000);
@@ -120,10 +121,12 @@ describe('undo and redo in the real app', () => {
   it('writes the same file again when an edit of two blocks is redone', () => withApp(async app => {
     const text = (first: string, second: string, last: string) => `甲${first}\n3) 乙\n\n丙${second}  \n丁\n\n<div>x</div>\n${last}`;
     const texts = [text('', '', '\n尾\n'), text('字', '', '\n尾\n'), text('字', '', ''), text('字', '', ''), text('字<', '', ''), text('字<', '二', ''), text('字<', '二', '').replace('丁\n', '丁\n\n\n')];
-    await app.open(texts[0]);
     const steps: Step[] = [[{ after: '甲' }, '字'], [{ before: '尾' }, 'Delete'], [{ empty: 0 }, 'Backspace'], [{ after: '字' }, '<'], [{ after: '丙' }, '二'], [{ after: '丁' }, 'Enter']];
-    for (const [i, step] of steps.entries()) expect(await act(app, step)).toBe(texts[i + 1]);
-    await travels(app, texts);
+    for (const first of [undefined, []]) {
+      await app.open(texts[0]);
+      for (const [i, step] of steps.entries()) expect(await act(app, step)).toBe(texts[i + 1]);
+      await travels(app, texts, first);
+    }
   }), 60000);
 
   // From the random checks: an empty paragraph at the end that is only there for the caret, a block that is a new
@@ -137,11 +140,13 @@ describe('undo and redo in the real app', () => {
     ['甲\n\n</div>\n\n02. 乙\n\n*   丙\n*   丁\n\n戊 <kbd>己</kbd>\n===\n', [[{ before: '乙' }, '字'], [{ after: '</kbd>' }, 'Backspace'], [{ before: '字' }, 'Shift+Enter'], [{ before: '丁' }, 'Shift+Enter']]],
     ['|甲|乙|\n|-|-|\n|丙|丁|\n\n# 戊 <kbd>己</kbd> ##\n\n尾\n', [[{ before: '戊' }, 'Enter'], [{ empty: 0 }, '字'], [{ before: '戊' }, 'Shift+Enter'], [{ after: '字' }, '二'], [{ after: '乙' }, '三']], [1, 0, 3]],
     ['## 甲 ##\n\n* 乙\n* 丙\n\n\n\n', [[{ after: '甲' }, '字'], [{ after: '丙' }, 'Shift+Enter'], [{ after: '乙' }, '/task'], [{ empty: -1 }, '字']]],
-  ] as [string, Step[], number[]?][])('goes any number of steps back and forward in %j', (source, steps, first) => withApp(async app => {
-    await app.open(source);
-    const texts = [source];
-    for (const step of steps) texts.push(await act(app, step));
-    expect(new Set(texts).size).toBe(texts.length);
-    await travels(app, texts, first);
+  ] as [string, Step[], number[]?][])('goes any number of steps back and forward in %j', (source, steps, first = []) => withApp(async app => {
+    for (const start of [undefined, first]) {
+      await app.open(source);
+      const texts = [source];
+      for (const step of steps) texts.push(await act(app, step));
+      expect(new Set(texts).size).toBe(texts.length);
+      await travels(app, texts, start);
+    }
   }), 60000);
 });

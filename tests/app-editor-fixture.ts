@@ -92,10 +92,13 @@ export class App {
   }
   async undo() { await this.page.keyboard.press('Control+z'); return this.state(); }
   async redo() { await this.page.keyboard.press('Control+y'); return this.state(); }
-  /** Several steps before the writer gets to run, as with the keys held down. */
-  async atOnce(command: 'undo' | 'redo', steps: number) {
-    await this.page.evaluate(([command, steps]) => { for (let i = 0; i < Number(steps); i++) (window as any).fileApp.surface.format(command); }, [command, steps]);
-    return this.state();
+  /** The text after several steps, with the writer kept out until the last one, as with the keys held down. */
+  atOnce(command: 'undo' | 'redo', steps: number): Promise<string> {
+    return this.page.evaluate(([command, steps]) => {
+      const { surface } = (window as any).fileApp;
+      for (let i = 0; i < Number(steps); i++) surface.format(command);
+      return surface.getMarkdown();
+    }, [command, steps]);
   }
   /** Text from another program. */
   paste(text: string) {
