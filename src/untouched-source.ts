@@ -60,6 +60,20 @@ function withMarkerCharacter(item: string, mark: string): string {
 function correspondence(oldKeys: unknown[], newKeys: unknown[], fallbackOld?: unknown[], fallbackNew?: unknown[],
   blank?: { old: Blank[]; next: Blank[] }): (number | undefined)[] {
   const positions = new Map<unknown, number[]>(), bySignature = !fallbackOld || !fallbackNew;
+  if (bySignature) {
+    // What is the same up to the edit and after it comes first. Among equal siblings or lines, such as
+    // blank lines, the first one found could be another one.
+    const most = Math.min(oldKeys.length, newKeys.length);
+    let head = 0, tail = 0;
+    while (head < most && oldKeys[head] === newKeys[head]) head++;
+    while (tail < most - head && oldKeys[oldKeys.length - 1 - tail] === newKeys[newKeys.length - 1 - tail]) tail++;
+    if (head || tail) {
+      const oldEnd = oldKeys.length - tail, newEnd = newKeys.length - tail;
+      const between = correspondence(oldKeys.slice(head, oldEnd), newKeys.slice(head, newEnd), undefined, undefined,
+        blank && { old: blank.old.slice(head, oldEnd), next: blank.next.slice(head, newEnd) });
+      return Array.from(newKeys, (_, i) => i < head ? i : i >= newEnd ? i - newEnd + oldEnd : between[i - head] === undefined ? undefined : between[i - head]! + head);
+    }
+  }
   for (let i = oldKeys.length - 1; i >= 0; i--) {
     if (bySignature && blank?.old[i] === 'line') continue;
     const queue = positions.get(oldKeys[i]);
@@ -119,8 +133,9 @@ function joinSourceLines(lines: string[], source: string, oldIndices: (number | 
   }).join('');
 }
 
-/** Literal code and math values omit their delimiters and each line's container indent. */
-function literalBlock(raw: string, oldValue: string, nextValue: string): string | null {
+/** Literal code and math values omit their delimiters and each line's container indent. `container` is
+ * what stands in front of the block on its first line. */
+function literalBlock(raw: string, oldValue: string, nextValue: string, container: string): string | null {
   const lines = raw.split(newline), before = oldValue.split(newline), after = nextValue.split(newline);
   const eol = raw.match(newline)?.[0] ?? '\n';
   const fenced = /^ {0,3}(?:\x60{3,}|~{3,}|\$\$)/.test(lines[0]);
@@ -130,12 +145,17 @@ function literalBlock(raw: string, oldValue: string, nextValue: string): string 
     return line !== undefined && line.endsWith(value) ? line.slice(0, line.length - value.length) : null;
   });
   if (prefixes.some(p => p === null)) return null;
+  // Indented code starts behind its container. Its other lines have that in front of them, too.
+  if (!fenced) prefixes[0] = container + prefixes[0];
+  // A blank line has no indentation that a text in its place or next to it could take over.
   const mapping = correspondence(before, after);
-  let indent = prefixes[0];
+  let indent = prefixes[Math.max(0, before.findIndex(Boolean))]!;
   const content = after.map((value, i) => {
-    const old = mapping[i];
-    if (old !== undefined) indent = prefixes[old];
-    return indent + value;
+    const old = mapping[i], prefix = old === undefined || value && !before[old] ? indent : prefixes[old]!;
+    if (old !== undefined && before[old]) indent = prefixes[old]!;
+    const line = (fenced || i ? prefix : prefix.slice(container.length)) + value;
+    // A new blank line has no spaces of its own. One that was there keeps them.
+    return value || old !== undefined && !before[old] ? line : line.replace(/[ \t]+$/, '');
   });
   const tail = first + before.length;
   const result = [...lines.slice(0, first), ...content, ...lines.slice(tail)];
@@ -578,7 +598,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
     }
     if (wholeBlocksOnly && a.type !== 'root') return written();
     if (isInlineNode(a) && !newline.test(raw)) return fresh(b);
-    if (a.type === 'code' || a.type === 'math') return literalBlock(raw, a.value!, b.value!) ?? fresh(b);
+    if (a.type === 'code' || a.type === 'math') return literalBlock(raw, a.value!, b.value!, linePrefix(old.body, start(a))) ?? fresh(b);
     if (a.type === 'text' && newline.test(raw)) return textLines(raw, fresh(b), a.value!, b.value!);
     const left = a.children, right = b.children;
     const unpositioned = (node: SourceNode) => node.position?.start.offset == null || node.position.end.offset == null;
@@ -588,10 +608,14 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       return right?.length ? next.body.slice(0, end(right.at(-1)!)).replace(/\r\n|\r|\n/g, eol) + rootTail(tail, left?.at(-1), right.at(-1)!) : tail;
     }
     if (a.type === 'tableCell' && (!left?.length || !right?.length)) {
-      const from = left?.length ? start(left[0]) - start(a) : /^\|?[ \t]*/.exec(raw)![0].length;
-      const to = left?.length ? end(left.at(-1)!) - start(a) : from;
-      return raw.slice(0, from) + (right?.length ? next.body.slice(start(right[0]), end(right.at(-1)!)) : '') + raw.slice(to);
+      const text = right?.length ? next.body.slice(start(right[0]), end(right.at(-1)!)) : '';
+      if (left?.length) return raw.slice(0, start(left[0]) - start(a)) + text + raw.slice(end(left.at(-1)!) - start(a));
+      // The spaces of an empty cell are only there to make it as wide as the others.
+      const [, open, spaces, close] = /^(\|?)([ \t]*)(\|?)$/.exec(raw) ?? ['', raw, '', ''], space = text && spaces && ' ';
+      return open + (text ? space + text + space : spaces) + close;
     }
+    // An empty cell needs a pipe on both sides, also in a table that has none at the edges.
+    if (a.type === 'tableRow' && !raw.startsWith('|') && right?.some(cell => !cell.children?.length)) return fresh(b);
     if (a.type === 'listItem' && left?.length && !right?.length) return markerFor(b.checked, a, old.body);
     if (a.type === 'listItem' && !left?.length && right?.length) {
       // Typing into an empty ordered item keeps its number, `.` or `)` and the spaces after it.
@@ -776,9 +800,9 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       const at = map[i];
       if (i) {
         if (a.type === 'table' && i === 1) {
-          result += left.length > 1 ? gap(1) : tail + eol;
+          result += left.length > 1 ? gap(1) : tail + eol + linePrefix(old.body, start(a));
           if (left.length === 1) tail = '';
-        } else if (a.type === 'table') result += at !== undefined && at > 1 ? gap(at) : eol;
+        } else if (a.type === 'table') result += at !== undefined && at > 1 ? gap(at) : eol + linePrefix(old.body, start(a));
         else if (a.type === 'listItem') result += itemGap(i);
         else if (at !== undefined && at > 0) result += keptGap(i);
         else result += insertedGap(i, right[i - 1], right[i]);

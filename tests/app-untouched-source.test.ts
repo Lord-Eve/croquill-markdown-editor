@@ -255,6 +255,8 @@ describe('untouched source through the real app', () => {
     cells: [
       ['|甲|乙|丙|\n|:-|-:|-|\n|丁|||\n||||\n', { empty: 0 }, ['字'], '|甲|乙|丙|\n|:-|-:|-|\n|丁|字||\n||||\n', '文', '|甲|乙|丙|\n|:-|-:|-|\n|丁|字文||\n||||\n'],
       ['|甲|乙|丙|\n|:-|-:|-|\n|丁|||\n||||\n', { after: '丁' }, ['Backspace'], '|甲|乙|丙|\n|:-|-:|-|\n||||\n||||\n', '文', '|甲|乙|丙|\n|:-|-:|-|\n|文|||\n||||\n'],
+      // Without pipes at its edges a row cannot have an empty cell there.
+      ['甲|乙\n-|-\n丁|戊\n己|庚\n', { after: '丁' }, ['Backspace'], '甲|乙\n-|-\n|   | 戊 |\n己|庚\n', '文', '甲|乙\n-|-\n| 文 | 戊 |\n己|庚\n'],
       ['|是|是|否|\n|:-|-:|-|\n|否|否|否|\n', { after: '是' }, ['字'], '|是字|是|否|\n|:-|-:|-|\n|否|否|否|\n', '文', '|是字文|是|否|\n|:-|-:|-|\n|否|否|否|\n'],
     ],
     // Characters in the edited block itself.
@@ -547,6 +549,38 @@ describe('untouched source through the real app', () => {
     expect((await app.state()).text).toBe(edited.replace('尾', '尾字'));
     for (let step = 0; step < 2; step++) await app.undo();
     expect(await app.text()).toBe(source);
+  }), 30000);
+
+  // Code with several blank lines in it. A new line goes in as far as the others do.
+  it.concurrent.each([
+    '*  项\n   ~~~js\n   甲\n\n   乙\n\n   丙\n   ~~~\n*  末\n', '*  项\n\n       甲\n\n       乙\n\n       丙\n\n*  末\n',
+    '段\n\n    甲\n\n    乙\n\n    丙\n', '> ~~~\n> 甲\n>\n> 乙\n>\n> 丙\n> ~~~\n>\n>末\n',
+  ])('keeps the other lines of code with blank lines: %j', original => withApp(async app => {
+    const source = between(original), line = /.*甲\n/.exec(original)![0], indent = line.slice(0, -2);
+    await app.open(source);
+    await app.place({ after: '甲' });
+    await app.press('Enter');
+    expect((await app.state()).text).toBe(source.replace(line, line + indent.trimEnd() + '\n'));
+    await app.press('字');
+    expect((await app.state()).text).toBe(source.replace(line, line + indent + '字\n'));
+    for (let step = 0; step < 2; step++) await app.undo();
+    expect(await app.text()).toBe(source);
+  }), 30000);
+
+  // A dash with nothing but typed spaces behind it is an empty list item to a parser. With an attribute in
+  // the document an edit is first tried right in the old source, where nothing puts a backslash.
+  it.concurrent.each([
+    ['> 下-\n\n# 题 {#id}\n', '> \\-  \n\n# 题 {#id}\n'],
+    ['* 甲\n* 下--\n\n# 题 {#id}\n', '* 甲\n* \\--  \n\n# 题 {#id}\n'],
+  ])('protects the start of a line that ends with typed spaces: %j', (original, expected) => withApp(async app => {
+    await app.open(between(original));
+    for (let count = 0; count < 2; count++) { await app.place({ after: original.includes('--') ? '--' : '-' }); await app.press(' '); }
+    await app.place({ after: '下' });
+    await app.press('Backspace');
+    expect((await app.state()).text).toBe(between(expected));
+    await app.reopens(between(expected));
+    for (let step = 0; step < 3; step++) await app.undo();
+    expect(await app.text()).toBe(between(original));
   }), 30000);
 
   // Right below indented code the parser takes such a list for text. Without the code it needs backslashes,
