@@ -500,6 +500,10 @@ export function tailAfter(tail: string, wasEmpty: boolean, isEmpty: boolean, opt
   return wasEmpty && !isEmpty && options.finalLineEnding !== false && !newline.test(tail) ? eol + tail : tail;
 }
 
+/** The file still ends with a line ending when the one it had was inside its last block, as with code
+ * that has no closing fence, and other text is at the end now. */
+export const needsLastEnding = (text: string, options: PreserveOptions) => !!options.finalLineEnding && !/[\r\n]$/.test(text);
+
 /** Reuse the previous spelling inside a changed block. Offsets always belong to
  * their own parser input. A table's alignment row lives in the gap after its header.
  * Null when nothing of it reads back as `accept` wants it. */
@@ -821,6 +825,7 @@ export function preserveUntouchedSource(original: string, serialized: string, be
       if (map.at(-1) !== left.length - 1 && ownsGap(left.length - 1)) tail = eol;
       // An empty paragraph that keeps its `<br />` line ends like any other line.
       if (!(blank!.next.at(-1) && result.endsWith('<br />'))) tail = rootTail(tail, left.at(-1), right.at(-1)!);
+      if (!tail && !blank!.next.at(-1) && needsLastEnding(result, options)) tail = eol;
     }
     return result + tail;
 

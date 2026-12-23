@@ -6,7 +6,7 @@ import { isBareHtmlBreak, parseMarkdownAst, preservedMarkdownBlocks, splitFrontm
 import { caretParagraph, isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { hasPlainExtension } from './rendered-source';
 import { isUntouched } from './rich-match';
-import { matchesRichDocument, tailAfter, type PreserveOptions } from './untouched-source';
+import { matchesRichDocument, needsLastEnding, tailAfter, type PreserveOptions } from './untouched-source';
 
 interface BlockRange { from: number; to: number; blocked: boolean; origin: string | null }
 /** `caret`: the last range is the editor's own paragraph at the end, which is not in the source. */
@@ -230,8 +230,9 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   while (windowStart > 0 && (raw[windowStart - 1] === ' ' || raw[windowStart - 1] === '\t')) windowStart--;
   if (left === 0) windowStart = splitFrontmatter(raw).prefix.length;
   const windowEnd = right === ranges.length ? raw.length : rightEnd + (/^[ \t]*/.exec(raw.slice(rightEnd))![0].length);
-  const rest = oldEnd < before.childCount ? raw.slice(end) : tailAfter(raw.slice(end), isEmptyRichParagraph(before.lastChild),
-    isEmptyRichParagraph(after.lastChild), options, /\r\n|\r|\n/.exec(raw)?.[0]);
+  const eol = /\r\n|\r|\n/.exec(raw)?.[0], emptied = isEmptyRichParagraph(after.lastChild);
+  let rest = oldEnd < before.childCount ? raw.slice(end) : tailAfter(raw.slice(end), isEmptyRichParagraph(before.lastChild), emptied, options, eol);
+  if (!rest && !emptied && needsLastEnding(text, options)) rest = eol!;
   const oldWindow = raw.slice(windowStart, windowEnd);
   const window = raw.slice(windowStart, start) + text + (right === ranges.length ? rest : rest.slice(0, windowEnd - end));
   const previous = parseMarkdownAst(oldWindow).children, current = parseMarkdownAst(window).children;

@@ -427,6 +427,14 @@ describe('untouched source through the real app', () => {
     expect((await app.undo()).text).toBe(text);
   }), 30000);
 
+  it.concurrent.each([['* 甲\n\n```\n码\n', '* 甲\n\n```\n码\n```\n\n字\n'], ['* 甲\n\n```\n码', '* 甲\n\n```\n码\n```\n\n字']])(
+    'ends the file as before when its last block went on to the end: %j', (original, expected) => withApp(async app => {
+      await app.open(original);
+      await app.place({ empty: -1 });
+      await app.press('字');
+      expect((await app.state()).text).toBe(expected);
+    }), 30000);
+
   // Splitting a list whose items came from an ordered one used to write list item attributes to the
   // first block of the document.
   it.concurrent.each(['<div align="center">块</div>\n', '### 题\n', '~~~js\n码\n~~~\n'])('keeps the first block when a joined list is split again: %j', first => withApp(async app => {
