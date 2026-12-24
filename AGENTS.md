@@ -42,6 +42,8 @@
 | `src/block-by-block.ts` | 按编辑器的块逐个拼出整篇：没碰过的块取原文，改过的块单独写、单独核对 |
 | `src/rich-match.ts`、`src/same-source.ts` | 写出的结果和编辑器逐块核对；判断两段源码是不是同样的文字 |
 | `src/list-labels.ts` | 列表项前面显示的编号，代替 Milkdown 会写错位置的同功能插件 |
+| `src/table-repair.ts` | 表格插件的修正：撤销、重做后不再补格子；只有表头的表格，下面那行空格子填了内容才写进文件 |
+| `src/paste-text.ts` | 粘贴一行纯文字时保留首尾空格；粘贴图片不丢说明 |
 | `src/html-sanitize.ts` | 块级 HTML 安全过滤；文档内容变成 DOM 只能经过它 |
 | `src/style.css` | 全部样式，主题变量在 `:root` 中 |
 | `src-tauri/src/documents.rs` | 读写文件、编码与换行检测、本地图片读取（含 Rust 单元测试） |
