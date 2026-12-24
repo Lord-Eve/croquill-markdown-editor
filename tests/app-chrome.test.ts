@@ -3,6 +3,7 @@ import type { Browser, Page } from '@playwright/test';
 import type { ViteDevServer } from 'vite';
 import { createTestServer } from './server';
 import { launchTestBrowser } from './browser';
+import { version } from '../package.json';
 
 describe('real application menus and TOC layout',()=>{
   let server:ViteDevServer,browser:Browser,page:Page,baseURL:string;
@@ -42,6 +43,19 @@ describe('real application menus and TOC layout',()=>{
     await page.waitForFunction(()=>(window as any).chromeHarness.writes.length>0);
     const result=await page.evaluate(()=>{const h=(window as any).chromeHarness;return {calls:h.calls,writes:h.writes,dirty:h.session.dirty,open:document.querySelectorAll('.menubar details[open]').length};});
     expect(result.calls).toEqual(['action:save']);expect(result.writes).toHaveLength(1);expect(result.writes[0]).toContain('新正文');expect(result).toMatchObject({dirty:false,open:0});
+  });
+
+  it('shows the version of the program in Help -> About',async()=>{
+    await page.evaluate(()=>{(window as any).chromeHarness.real=true;});
+    expect(await page.locator('.menu:has([data-action="help"]) button').last().textContent()).toBe('关于 Croquill');
+    const dialog=page.locator('.app-dialog');
+    for(const key of ['Enter','Escape']){
+      await page.locator('summary[data-menu-key="h"]').click();await page.locator('.menubar [data-action="about"]').click();await dialog.waitFor();
+      expect(await dialog.locator('h2').textContent()).toBe('关于 Croquill');
+      expect(await dialog.locator('p').textContent()).toBe('Croquill — Markdown Editor\n版本 '+version);
+      expect(await dialog.locator('button').allTextContents()).toEqual(['确定']);
+      await page.keyboard.press(key);expect(await dialog.count()).toBe(0);
+    }
   });
 
   it('routes application find shortcuts and keyboard menu activation once',async()=>{

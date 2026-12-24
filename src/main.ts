@@ -18,6 +18,7 @@ import { installGlobalShortcuts } from './shortcuts';
 import { droppedDocumentPath } from './dropped-document';
 import { markdownForWordCount } from './fidelity';
 import { canOpenLink, hasExternalLinkScheme } from './inline-source';
+import { version } from '../package.json';
 import './style.css';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -36,7 +37,7 @@ app.innerHTML = `
     <details><summary data-menu-key="o">格式(O)</summary><div class="menu"><button data-format="bold">加粗<span>Ctrl+B</span></button><button data-format="italic">斜体<span>Ctrl+I</span></button><button data-format="strike">删除线<span>Ctrl+Shift+X</span></button><button data-format="highlight">高亮</button><button data-format="link">链接<span>Ctrl+K</span></button><button data-format="code">行内代码</button></div></details>
 <details><summary data-menu-key="v">视图(V)</summary><div class="menu"><button data-action="mode">切换源码模式<span>Ctrl+/</span></button><button data-action="focus-mode" role="menuitemcheckbox">专注模式<span>F8</span></button><button data-action="typewriter" role="menuitemcheckbox">打字机模式<span>F9</span></button><button data-action="sidebar">显示／隐藏侧栏<span>Ctrl+Shift+L</span></button><button data-action="files">文件侧栏</button><button data-action="outline">大纲侧栏</button><hr><button data-action="smaller">缩小字号</button><button data-action="larger">放大字号</button></div></details>
     <details><summary data-menu-key="t">主题(T)</summary><div class="menu"><button data-action="light">GitHub · 浅色</button><button data-action="dark">Night · 深色</button></div></details>
-    <details><summary data-menu-key="h">帮助(H)</summary><div class="menu"><button data-action="help">使用说明</button></div></details>
+    <details><summary data-menu-key="h">帮助(H)</summary><div class="menu"><button data-action="help">使用说明</button><hr><button data-action="about">关于 Croquill</button></div></details>
   </nav>
   <div class="document-label" title=""><span id="dirty-dot" hidden></span><span id="filename">未命名</span></div>
 </header>
@@ -389,6 +390,7 @@ async function action(name:string, path?:string) {
     if(name==='open'||name==='recent'){if(!desktop){toast('请在桌面程序中打开本地文件');return;}if(name==='recent'&&path)await requireRecentFile(path);if(name==='open'||path)await openDocument(path);}
     if(name==='save'||name==='saveAs'){if(!desktop){toast('请在桌面程序中保存本地文件');return;}if(await saveCurrentDocument(name==='saveAs'))toast('已保存到本地');}
     if(name==='mode'){outlineController.clearPin();await surface.setMode(surface.mode==='rich'?'source':'rich');outlineController.scheduleSync(true);}
+    if(name==='about')await modal('关于 Croquill','Croquill — Markdown Editor\n版本 '+version,[{label:'确定',value:'ok',primary:true}]);
     if(name==='help')await modal('在 Croquill 中写作','直接输入 Markdown：标题、列表、引用和加粗会自然排版。点击正文继续修改。\n\n左侧文件标签可打开文件夹，单击文件切换；分隔边可拖动调宽，底部按钮收起侧栏。\n\nCtrl+Shift+O 打开文件夹\nCtrl+N 新建　Ctrl+O 打开　Ctrl+S 保存\nCtrl+Shift+S 另存为　Ctrl+/ 切换源码\nCtrl+B 加粗　Ctrl+I 斜体　Ctrl+K 链接\nCtrl+1～6 标题　Ctrl+0 正文　Ctrl+= / Ctrl+- 升降标题级别\n标题行首按退格变回正文\nTab / Shift+Tab 调整列表层级\n\n文件菜单可以导出 HTML 和 PDF。自动保存默认关闭，开启后会在停手约一秒时保存已有路径的文档。源码保护提示表示当前语法需在源码模式编辑；编辑后的 Markdown 可能被规范化。', [{label:'开始写作',value:'ok',primary:true}]);
   });
 }
