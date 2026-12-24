@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.12.1] - 2026-12-23
+
 ### 新增
 
 - “帮助”菜单里加了“关于 Croquill”，可以看到当前版本号。
@@ -310,7 +312,7 @@
 - 自动测试：TypeScript 类型检查通过，Vitest 31 项通过
 - 桌面实测（2026-10-27，Windows 11）：输入、保存为中文加空格的文件名、未保存关闭提示（取消 / 保存）、重新打开、源码模式往返编辑、打开含表格 / 代码块 / 图片的示例文档，全部正常
 
-[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.12.0...HEAD
+[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.12.1...HEAD
 [0.2.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Lord-Eve/croquill-markdown-editor/releases/tag/v0.1.0
@@ -325,3 +327,4 @@
 [0.10.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.9.0...v0.10.0
 [0.11.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.10.0...v0.11.0
 [0.12.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.11.0...v0.12.0
+[0.12.1]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.12.0...v0.12.1
