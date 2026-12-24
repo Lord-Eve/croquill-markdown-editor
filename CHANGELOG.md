@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.12.0] - 2026-12-23
+
 ### 修复
 
 - **没碰过的内容不再被改写**。0.11.0 及以前，在段尾打空格等操作会让整篇没碰过的内容被改成默认写法（`*` 变成 `-`、行尾两个空格变成反斜杠、表格重新对齐），现在不会了：只有正在改的那一处会变，其他内容和空行一个字都不动。段尾留着空格、在空格旁边回车、标签改到一半、在带子列表的项末尾回车时都一样。
@@ -304,7 +306,7 @@
 - 自动测试：TypeScript 类型检查通过，Vitest 31 项通过
 - 桌面实测（2026-10-27，Windows 11）：输入、保存为中文加空格的文件名、未保存关闭提示（取消 / 保存）、重新打开、源码模式往返编辑、打开含表格 / 代码块 / 图片的示例文档，全部正常
 
-[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.11.0...HEAD
+[未发布]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.12.0...HEAD
 [0.2.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Lord-Eve/croquill-markdown-editor/releases/tag/v0.1.0
@@ -318,3 +320,4 @@
 [0.9.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.8.0...v0.9.0
 [0.10.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.9.0...v0.10.0
 [0.11.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.10.0...v0.11.0
+[0.12.0]: https://github.com/Lord-Eve/croquill-markdown-editor/compare/v0.11.0...v0.12.0
