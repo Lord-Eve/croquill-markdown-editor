@@ -7,6 +7,7 @@ import type { EditorView as PMView } from '@milkdown/kit/prose/view';
 import { addTimer } from '@milkdown/kit/utils';
 import { isEmptyRichParagraph, takesCaretParagraph } from './empty-paragraph-writer';
 import { splitFrontmatter } from './fidelity';
+import { hasBareRow } from './rich-match';
 import { parsePositionedRichMarkdown } from './rich-markdown';
 import { normalizedOffset, sourceOffset } from './search-core';
 
@@ -384,7 +385,7 @@ function nodePairCompatible(body: string, astNode: AstNodeLike, pmNode: PMNode):
     if (image.type === 'image' && image.url === pmNode.attrs.src && (image.alt ?? '') === pmNode.attrs.alt &&
       (image.title ?? '') === pmNode.attrs.caption) return 'degenerate';
   }
-  if (pmType === 'table' && astNode.type === 'table' && astNode.children?.length === pmNode.childCount) return 'degenerate';
+  if (pmType === 'table' && astNode.type === 'table' && astNode.children?.length === pmNode.childCount - (hasBareRow(pmNode) ? 1 : 0)) return 'degenerate';
   if ((pmType === 'code_block' || pmType === 'math_block') && (astNode.type === 'code' || astNode.type === 'math')) {
     if (pmNode.textContent.replace(/\r\n?/g, '\n') === astNode.value?.replace(/\r\n?/g, '\n')) return 'degenerate';
   }

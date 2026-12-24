@@ -217,7 +217,9 @@ export function localMarkdown(index: BlockIndex, raw: string, before: RichNode, 
   // Newly split or replaced blocks can lack an opening counterpart. The text of a paragraph or a
   // heading is its own source, so none of the opening-source restorers apply to it.
   if (origin === null && newDoc.content.content.every(block => ['paragraph', 'heading'].includes(block.type.name))) origin = '';
-  if (origin === null || splitFrontmatter(old).prefix || splitFrontmatter(origin).prefix) return null;
+  // After the whole document was written, the opening source of an edited block is not known any more.
+  origin ??= old;
+  if (splitFrontmatter(old).prefix || splitFrontmatter(origin).prefix) return null;
   // Spaces on a blank line go away with the paragraph they stand for.
   let written = writer.serialize(oldDoc, newDoc, /[^ \t\r\n]/.test(old) ? old : '', origin, index.plainExtension);
   const reads = () => {

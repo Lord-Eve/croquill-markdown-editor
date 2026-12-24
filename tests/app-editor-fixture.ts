@@ -50,7 +50,9 @@ export class App {
           // Where a blank line cannot stand for an empty paragraph, a line with a break does.
           return [name, attrs.level ?? '', lines.join('\n') === '<br />' ? '' : lines.join('\n')];
         }
-        const children = node.content.content.map((child: any) => shown(child, cell || /^table/.test(name), unguard));
+        // The editor shows an empty row below a header that is alone in the file.
+        const blocks = name === 'table' && attrs.headerOnly && node.childCount === 2 && !node.child(1).textContent ? [node.child(0)] : node.content.content;
+        const children = blocks.map((child: any) => shown(child, cell || /^table/.test(name), unguard));
         return [name, attrs.order ?? attrs.checked ?? attrs.alertType ?? '', ...children];
       };
       h.shown = (markdown?: string) => {
@@ -100,14 +102,31 @@ export class App {
       return surface.getMarkdown();
     }, [command, steps]);
   }
-  /** Text from another program. */
-  paste(text: string) {
-    return this.page.evaluate(text => {
+  /** Text from another program, which can add other formats. */
+  paste(text: string, formats: Record<string, string> = {}) {
+    return this.page.evaluate(formats => {
       const { surface } = (window as any).fileApp, view = surface.richView(), clipboardData = new DataTransfer();
       view.dispatch(view.state.tr.setMeta('closeHistory$', true));
-      clipboardData.setData('text/plain', text);
+      for (const [type, data] of Object.entries(formats)) clipboardData.setData(type, data);
       view.dom.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
-    }, text);
+    }, { 'text/plain': text, ...formats });
+  }
+  /** What Croquill puts on the clipboard for the selection. */
+  copy(): Promise<Record<string, string>> {
+    return this.page.evaluate(() => {
+      const clipboardData = new DataTransfer();
+      (window as any).fileApp.surface.richView().dom.dispatchEvent(new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true }));
+      return Object.fromEntries([...clipboardData.types].map(type => [type, clipboardData.getData(type)]));
+    });
+  }
+  /** Replace all matches with the search panel. */
+  async replaceAll(query: string, replacement: string) {
+    await this.page.keyboard.press('Control+h');
+    await this.page.locator('[aria-label="查找内容"]').fill(query);
+    await this.page.locator('[aria-label="替换为"]').fill(replacement);
+    await this.page.locator('[data-search-command="all"]').click();
+    await this.page.locator('[data-search-command="close"]').click();
+    return this.state();
   }
   /** Click the checkbox of the task with this text. */
   async tick(text: string) {

@@ -221,6 +221,34 @@ describe('long document publishing', () => {
     expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
   }, 60000);
 
+  // Work order 19: a deletion across two blocks writes the whole document. After that the source of a list as it was
+  // opened is not known any more. An edit of one stays an edit of that block.
+  it('writes an edited list on its own after the whole document was written', async () => {
+    const block = (i: number, item = '项', cell = '格', quoted = '引') => `* 甲${i}号\n*   ${item}${i}号\n\n## 题 ${i}号 ##\n\n|左|右|\n|:-|-:|\n|一|${cell}${i}号|\n\n>乙\n>${quoted}${i}号\n\n`;
+    const sections = Array.from({ length: 600 }, (_, i) => block(i)), expected = [...sections];
+    const steps: [needle: string, keys: string[], typed: string, index: number, text: string, to?: string][] = [
+      ['项100号', [], '一', 100, block(100).replace('项100号', '项100号一')],
+      ['格200号', [], '一', 200, block(200).replace('格200号', '格200号一')],
+      ['引300号', [], '一', 300, block(300).replace('引300号', '引300号一')],
+      ['项400号', [], '一', 400, block(400).replace('项400号', '项400号一')],
+      ['项400号一', ['Backspace'], '', 400, block(400).replace('项400号\n\n## 题 400号 ##', '项400号一'), '题 400号'],
+      ['项100号一', [], '二', 100, block(100).replace('项100号', '项100号一二')],
+      ['格200号一', [], '二', 200, block(200).replace('格200号', '格200号一二')],
+      ['引300号一', [], '二', 300, block(300).replace('引300号', '引300号一二')],
+      ['项100号一二', [], '三', 100, block(100).replace('项100号', '项100号一二三')],
+      ['项500号', [], '一', 500, block(500).replace('项500号', '项500号一')],
+    ];
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.keysAndText(...args),
+      [sections.join(''), steps.map(([needle, keys, typed, , , to]) => [needle, keys, typed, to])] as const);
+    expect(loadParses).toBeGreaterThan(0);
+    steps.forEach(([, , , index, text], k) => {
+      expected[index] = text;
+      // Every byte outside the edited block stays as it was.
+      expect(results[k].text).toBe(expected.join(''));
+    });
+    expect(results.map((step: { parses: number }) => step.parses > 0)).toEqual(steps.map((_, k) => k === 4));
+  }, 60000);
+
   // Whether a space at the start of a paragraph can stay a space depends on the block above it. Only
   // the edited paragraph has to be looked at again, however many others there are.
   it('checks the spaces at the start of other paragraphs once', async () => {
