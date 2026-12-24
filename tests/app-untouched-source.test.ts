@@ -956,6 +956,88 @@ describe('untouched source through the real app', () => {
     expect(await copied('cut')).toBe(expected);
   }), 30000);
 
+  // Work order 19: the editor shows an empty row below a header that is alone in the file. It is in the file once there
+  // is something in it. A row that is in the file stays there.
+  const header = '|甲|乙|\n|-|-|\n';
+  it.concurrent.each([
+    [header, [[{ after: '甲' }, ['一'], '|甲一|乙|\n|-|-|\n'], [{ after: '甲一' }, ['Tab', 'Tab', '丙'], '|甲一|乙|\n|-|-|\n|丙||\n'], [{ after: '丙' }, ['Backspace'], '|甲一|乙|\n|-|-|\n'],
+      [{ after: '乙' }, ['Tab', 'Tab', '丁'], '|甲一|乙|\n|-|-|\n||丁|\n'], [{ after: '甲一' }, ['二'], '|甲一二|乙|\n|-|-|\n||丁|\n']]],
+    ['*  甲\n\n   |左 ==高==|右|\n   |-|-|\n*  乙\n', [[{ after: '左' }, ['一'], '*  甲\n\n   |左一 ==高==|右|\n   |-|-|\n*  乙\n'], [{ after: '左一' }, ['二'], '*  甲\n\n   |左一二 ==高==|右|\n   |-|-|\n*  乙\n']]],
+    ['>|左|右|\n>|:-|-:|\n>\n>乙\n', [[{ after: '左' }, ['一'], '>|左一|右|\n>|:-|-:|\n>\n>乙\n'], [{ after: '乙' }, ['二'], '>|左一|右|\n>|:-|-:|\n>\n>乙二\n']]],
+    [header + '|||\n', [[{ after: '甲' }, ['一'], '|甲一|乙|\n|-|-|\n|||\n']]], [header + '|丙||\n', [[{ after: '丙' }, ['Backspace'], header + '|||\n']]],
+    // Without pipes at the edges, and a header with a tag in it.
+    ['甲|乙\n-|-\n', [[{ after: '乙' }, ['一'], '甲|乙一\n-|-\n']]], ['|甲 <kbd>K</kbd>|乙|\n|-|-|\n', [[{ after: '乙' }, ['一'], '|甲 <kbd>K</kbd>|乙一|\n|-|-|\n'], [{ after: 'K' }, ['L'], '|甲 <kbd>KL</kbd>|乙一|\n|-|-|\n']]],
+  ] as [string, [Place, string[], string][]][])('writes the empty row of a table when there is something in it: %j', (source, steps) => withApp(async app => {
+    for (const eol of ['\n', '\r\n']) {
+      const file = (text: string) => between(text + '\n段\n').replaceAll('\n', eol), texts = [file(source)];
+      await app.open(texts[0]);
+      for (const [where, keys, expected] of steps) {
+        await app.place(where);
+        for (const key of keys) await app.press(key);
+        texts.push(file(expected));
+        expect((await app.state()).text).toBe(texts.at(-1));
+      }
+      for (const text of texts.slice(0, -1).reverse()) expect((await app.undo()).text).toBe(text);
+      for (const text of texts.slice(1)) expect((await app.redo()).text).toBe(text);
+    }
+  }), 60000);
+
+  // The buttons at the edges of a table. Without cells in that row they did nothing before the first edit.
+  it.concurrent.each([
+    ['row', false, '|甲|乙|\n|-|-|\n|||\n|||\n'], ['row', true, '|甲一|乙|\n|-|-|\n|||\n|||\n'],
+    ['column', false, '| 甲 |    | 乙 |\n| - | :- | - |\n'], ['column', true, '| 甲一 |    | 乙 |\n| -- | :- | - |\n'],
+    ['delete', false, '| 乙 |\n| - |\n'], ['delete', true, '| 乙 |\n| - |\n'],
+    ['right', false, '|  甲 | 乙 |\n| -: | - |\n'], ['right', true, '| 甲一 | 乙 |\n| -: | - |\n'],
+  ] as const)('changes a table that is a header alone with its buttons: %s, after an edit: %s', (button, isEdited, expected) => withApp(async app => {
+    const { page } = app, source = between(header), errors: string[] = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    await app.open(source);
+    const texts = [source];
+    if (isEdited) {
+      await app.place({ after: '甲' });
+      await app.press('一');
+      texts.push((await app.state()).text);
+      expect(texts[1]).toBe(source.replace('甲', '甲一'));
+    }
+    await page.evaluate(() => { const view = (window as any).fileApp.surface.richView(); view.dispatch(view.state.tr.setMeta('closeHistory$', true)); });
+    const table = page.locator('.milkdown-table-block').first(), cell = (await table.locator(button === 'row' ? 'td' : 'th').first().boundingBox())!;
+    const isLine = button === 'row' || button === 'column', middle = [cell.x + cell.width / 2, cell.y + cell.height / 2];
+    await page.mouse.move(button === 'column' ? cell.x + cell.width - 3 : middle[0], button === 'row' ? cell.y + cell.height - 3 : middle[1]);
+    const handle = table.locator(`[data-role="${{ row: 'x-line', column: 'y-line', delete: 'col', right: 'col' }[button]}-drag-handle"][data-show="true"]`);
+    if (isLine) await handle.locator('.add-button').click();
+    else {
+      await handle.click();
+      await handle.locator('.button-group[data-show="true"] button').nth(button === 'right' ? 2 : 3).click();
+    }
+    const { text } = await app.state();
+    expect(text).toBe(between(expected));
+    await app.reopens(text);
+    texts.push(text);
+    await page.evaluate(() => (window as any).fileApp.surface.focus());
+    for (const before of texts.slice(0, -1).reverse()) expect((await app.undo()).text).toBe(before);
+    for (const after of texts.slice(1)) expect((await app.redo()).text).toBe(after);
+    expect(errors).toEqual([]);
+  }), 40000);
+
+  // The file has one row less than the editor. The caret and the matches of a search are still found, also in what
+  // comes after the table.
+  it.concurrent.each([false, true])('finds its way in a table that is a header alone, after an edit: %s', isEdited => withApp(async app => {
+    const { page } = app, source = between(header + '\n后面的字\n');
+    await app.open(source);
+    if (isEdited) { await app.place({ after: '甲' }); await app.press('一'); }
+    const { text } = await app.state();
+    expect(text).toBe(isEdited ? source.replace('甲', '甲一') : source);
+    for (const [where, offset] of [[{ after: '乙' }, text.indexOf('|甲')], [{ after: '后面' }, text.indexOf('后面') + 2]] as [Place, number][]) {
+      await app.place(where);
+      const caret = (await app.state()).pos;
+      await page.evaluate(() => (window as any).fileApp.surface.setMode('source'));
+      expect(await page.evaluate(() => (window as any).fileApp.surface.source.state.selection.main.head)).toBe(offset);
+      await page.evaluate(() => (window as any).fileApp.surface.setMode('rich'));
+      if ((where as any).after === '后面') expect((await app.state()).pos).toBe(caret);
+    }
+    expect((await app.state()).text).toBe(text);
+  }), 40000);
+
   // Section 4 G.
   it('leaves a composition behind a space alone until it ends', () => withApp(async app => {
     const { page } = app, original = between('甲\n');

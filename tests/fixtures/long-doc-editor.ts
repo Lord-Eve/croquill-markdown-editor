@@ -273,9 +273,10 @@ export async function typeBelowIndentedParagraphs(count: number) {
   } finally { w.largeInput = 0; await s.destroy(); }
 }
 
-/** Keys and text in a long document (work orders 17 and 18). Each step puts the caret after `needle`, or
- * leaves it where it is, sends the keys and publishes. `parses` counts full reparses, as below. */
-export async function keysAndText(source: string, steps: [needle: string, keys: string[], typed: string][]) {
+/** Keys and text in a long document (work orders 17 to 19). Each step puts the caret after `needle`, or
+ * leaves it where it is, sends the keys and publishes. With `to` the text from `needle` up to the end of that
+ * one is selected. `parses` counts full reparses, as below. */
+export async function keysAndText(source: string, steps: [needle: string, keys: string[], typed: string, to?: string][]) {
   const s = makeSurface(), w = window as any;
   try {
     w.largeInput = Math.floor(source.length / 2); w.largeParses = 0;
@@ -283,16 +284,17 @@ export async function keysAndText(source: string, steps: [needle: string, keys: 
     check(s.mode === 'rich', 'Long document opened in source mode');
     const loadParses = w.largeParses;
     const view: EditorView = s.richView(), results: { parses: number; text: string }[] = [];
-    for (const [needle, keys, typed] of steps) {
+    const endOf = (needle: string) => {
       let at = -1;
       view.state.doc.descendants((node, pos) => {
-        if (at < 0 && needle && node.isText && node.text!.endsWith(needle)) at = pos + node.nodeSize;
+        if (at < 0 && node.isText && node.text!.endsWith(needle)) at = pos + node.nodeSize;
         return at < 0;
       });
-      if (needle) {
-        check(at >= 0, 'Missing text: ' + needle);
-        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at)));
-      }
+      check(at >= 0, 'Missing text: ' + needle);
+      return at;
+    };
+    for (const [needle, keys, typed, to] of steps) {
+      if (needle) view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, endOf(needle), to ? endOf(to) : undefined)));
       w.largeParses = 0;
       for (const key of keys) {
         view.dom.dispatchEvent(new KeyboardEvent('keydown', { key, keyCode: key === 'Enter' ? 13 : 8, bubbles: true, cancelable: true }));

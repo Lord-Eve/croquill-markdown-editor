@@ -14,6 +14,10 @@ interface FlowNode {
  * no file can contain it. */
 export const EMPTY_PARAGRAPH_MARK = `<!--croquill-empty-${Math.random().toString(36).slice(2)}-->`;
 
+const MARKED_LINE_END = new RegExp('[ \\t]*' + EMPTY_PARAGRAPH_MARK, 'g');
+/** Source that is shown as it is, with blank lines in the place of the marks. */
+export const withoutEmptyParagraphMarks = (source: string) => source.replace(MARKED_LINE_END, '');
+
 const containers = new Set(['root', 'blockquote', 'list', 'listItem', 'footnoteDefinition']);
 
 /** A paragraph without content: a blank line beyond the one that only separates two blocks. */

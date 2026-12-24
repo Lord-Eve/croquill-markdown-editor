@@ -47,6 +47,7 @@ import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
 import { listLabelPlugin } from './list-labels';
 import { applyListOrders, listItemMarkers, planListMove, writeListMarkers, type ListMovePlan } from './list-markers';
 import { preserveTableSource } from './table-source';
+import { configureTables } from './table-repair';
 import { configureEmptyListItems, preserveEmptyListSource } from './empty-list';
 import { createInlineRawMarkdown, handleInlineRawKey, hasUnsafeInlineTableContent } from './inline-raw';
 import { alertBlock, configureAlerts } from './alerts';
@@ -64,6 +65,7 @@ import { applySourceChanges, normalizedOffset, normalizedSource, replacementProb
 import { setSourceMatches, setSourceVersion, sourceSearchHighlights, sourceVersion, sourceVersionHistory } from './source-search-state';
 import { nextHeadingLevel, sourceHeadingChange } from './heading-level';
 import { CROQUILL_CLIPBOARD_MIME, handleRichCopyCut } from './rich-copy';
+import { configureImageText, pasteLine } from './paste-text';
 import './rendered-syntax.css';
 
 function sourceCodeSchema(schema: NodeSchema): NodeSchema {
@@ -337,6 +339,7 @@ export class MarkdownSurface {
       clear: () => { this.searchPainter.clear(); this.source?.dispatch({ effects: setSourceMatches.of({ matches: [], current: 0 }) }); },
     });
     this.find.mount(options.richRoot);
+    options.richRoot.addEventListener('keydown', this.handleKeyAfterTravel, { capture: true });
     for (const root of [options.richRoot, options.sourceRoot]) {
       root.addEventListener('paste', this.handleImagePaste, { capture: true });
       root.addEventListener('drop', this.handleImageDrop, { capture: true });
@@ -344,6 +347,17 @@ export class MarkdownSurface {
       root.addEventListener('keydown', this.handleSearchShortcut, { capture: true });
     }
   }
+
+  /** What undo or redo brought back is published before the next edit, with the source it had. Written together
+   * with that edit it would get the default spelling. */
+  private settleTravel(): void {
+    if (this.hasTravelled && !this.isComposing()) this.getMarkdown();
+  }
+  /** The first key of an input method comes before its composition, and there is no other chance until that ends.
+   * All other edits are seen as transactions. The keys of undo and redo themselves can be held down. */
+  private handleKeyAfterTravel = (event: KeyboardEvent): void => {
+    if (!event.ctrlKey && !event.metaKey && !['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) this.settleTravel();
+  };
 
   private handleSearchShortcut = (event: KeyboardEvent): void => {
     if (event.isComposing || this.isComposing() || event.altKey || !(event.ctrlKey || event.metaKey) || !['f', 'h'].includes(event.key.toLowerCase())) return;
@@ -822,6 +836,7 @@ export class MarkdownSurface {
     this.cancelModeScrollRestore?.();
     this.cancelModeScrollRestore = undefined;
     this.cancelRichTimer();
+    this.options.richRoot.removeEventListener('keydown', this.handleKeyAfterTravel, { capture: true });
     for (const root of [this.options.richRoot, this.options.sourceRoot]) {
       root.removeEventListener('paste', this.handleImagePaste, { capture: true });
       root.removeEventListener('drop', this.handleImageDrop, { capture: true });
@@ -1088,7 +1103,6 @@ export class MarkdownSurface {
   }
 
   private setOriginText(text: string): void {
-    this.blockSteps = [];
     this.releaseOrigin?.();
     this.releaseOrigin = retainMarkdown(splitFrontmatter(text).body);
     this.richOriginText = text;
@@ -1481,7 +1495,7 @@ export class MarkdownSurface {
     try {
       if (this.crepe) await this.crepe.destroy();
       this.options.richRoot.replaceChildren();
-      this.richExactSources.clear(); this.richExactDrafts.clear(); this.richContexts.clear(); this.richContextVersion = ''; this.richEnterSources = [];
+      this.richExactSources.clear(); this.richExactDrafts.clear(); this.richContexts.clear(); this.richContextVersion = ''; this.richEnterSources = []; this.blockSteps = []; this.hasTravelled = false;
       const parts = splitFrontmatter(this.raw);
       this.richDefaultNewline = /\r\n|\r|\n/.exec(this.raw)?.[0] || '\n';
       this.setOriginText(this.raw);
@@ -1556,6 +1570,8 @@ export class MarkdownSurface {
         configureInlineSource(ctx);
         configureAlerts(ctx);
         configureTocFootnotes(ctx);
+        configureTables(ctx);
+        configureImageText(ctx);
         ctx.update(remarkPluginsCtx, plugins => [
           ...richMarkdownTransforms.map(plugin => ({ plugin, options: {} })), ...plugins, { plugin: sharedRichParser, options: {} },
         ]);
@@ -1607,6 +1623,8 @@ export class MarkdownSurface {
         return {
           ...schema,
           attrs: { ...schema.attrs, alt: { default: '', validate: 'string' } },
+          parseDOM: schema.parseDOM!.map(rule => ({ ...rule, getAttrs: (dom: HTMLElement) =>
+            ({ ...(rule.getAttrs as (dom: HTMLElement) => object)(dom), alt: dom.getAttribute('alt') ?? '' }) }) as typeof rule),
           parseMarkdown: {
             ...schema.parseMarkdown,
             runner: (state, node, type) => {
@@ -1625,6 +1643,9 @@ export class MarkdownSurface {
       }));
       crepe.editor.use($prose(() => new Plugin({
         filterTransaction: transaction => {
+          // The document does not have the edit yet. A change that is not in the history comes from a plugin.
+          if (this.hasTravelled && !this.suppress && transaction.docChanged && transaction.before === this.richView().state.doc &&
+              !isHistoryTransaction(transaction) && transaction.getMeta('addToHistory') !== false) this.settleTravel();
           if (!transaction.docChanged || !hasUnsafeInlineTableContent(transaction.doc)) return true;
           this.options.onWarning?.('多行或含未转义竖线的原文片段不能放入表格，请在表格外粘贴。');
           return false;
@@ -1643,9 +1664,9 @@ export class MarkdownSurface {
               if (event.target instanceof Element && event.target.closest('textarea, input, .cm-editor, .croquill-html-source')) return false;
               if (view.state.selection.$from.parent.type.spec.code) return false;
               const input = (view as unknown as { input?: { shiftKey?: boolean; lastKeyCode?: number } }).input;
-              if (input?.shiftKey && input.lastKeyCode !== 45) return false;
-              const internal = event.clipboardData.getData(CROQUILL_CLIPBOARD_MIME);
-              if (!internal) return false;
+              const isPlain = input?.shiftKey && input.lastKeyCode !== 45;
+              const internal = isPlain ? '' : event.clipboardData.getData(CROQUILL_CLIPBOARD_MIME);
+              if (!internal) return pasteLine(view, event, text => this.parseRich(text));
               if (view.pasteHTML(internal)) {
                 event.preventDefault();
                 return true;

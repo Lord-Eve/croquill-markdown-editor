@@ -127,6 +127,64 @@ describe('pasted text and undo in the real app', () => {
   ])('pastes code into the text of %j after %j', (source, after, clip, expected) => withApp(app =>
     pastes(app, above + source + below, { after }, clip, above + expected + below, true)), 30000);
 
+  // Work order 19: a parser drops the spaces around a line. `selected` ends what the pasted text takes the place of.
+  const line = (text: string) => `${above}${text}\n\n\n\n1) 尾\n`, inEmpty = (text: string) => `${above}hello\n\n${text}\n\n1) 尾\n`, cells = `${above}|甲|乙|\n|-|-|\n|丙|丁|\n`;
+  it.concurrent.each([
+    [line('hello'), { after: 'hello' }, ' world', line('hello world')], [line('hello'), { after: 'hello' }, 'world ', line('helloworld ')],
+    [line('hello'), { after: 'hello' }, '  a **b** ', line('hello  a **b** ')], [line('hello'), { after: 'hello' }, '\tx', line('hello\tx')],
+    [line('hello'), { after: 'hello' }, ' ', line('hello ')], [line('hello'), { after: 'he' }, ' p ', line('he p o'), { after: 'hell' }],
+    // Not a paragraph: as before.
+    [line('hello'), { after: 'hello' }, ' - 项', line('hello项')], [line('hello'), { after: 'hello' }, ' # 题 ', line('hello题')],
+    [line('hello'), { empty: 0 }, ' world', inEmpty(' world')], [line('# hello'), { after: 'hello' }, ' world ', line('# hello world ')],
+    // Code in the place of a whole paragraph, as before.
+    [line('hello'), { empty: 0 }, '    code', inEmpty('```\ncode\n```')], [line('hello'), { empty: 0 }, '  \tcode ', inEmpty('```\ncode \n```')],
+    [line('hello'), { before: 'hello' }, '    code', line('```\ncode\n```'), { after: 'hello' }], [line('hello'), { after: 'hello' }, '    code', line('hello    code')],
+    [cells, { after: '丙' }, ' x ', cells.replace('丙', '丙 x ')], [cells.replace('丁', ''), { empty: 0 }, '    x', cells.replace('丁', '    x')],
+    // The text and the title of a picture.
+    [line('hello'), { empty: 0 }, '![说明](a.png)', inEmpty('![说明](a.png)')], [line('hello'), { empty: 0 }, '![说明](a.png "题")', inEmpty('![说明](a.png "题")')],
+    [line('hello'), { empty: 0 }, '甲 ![说明](a.png) 乙', inEmpty('甲 ![说明](a.png) 乙')], [line('hello'), { empty: 0 }, ' 甲 ![说明](a.png "题") 乙 ', inEmpty(' 甲 ![说明](a.png "题") 乙 ')],
+    // A table that is a header alone stays one.
+    [line('hello'), { empty: 0 }, '|甲|乙|\n|-|-|', inEmpty('\n\n| 甲  | 乙  |\n| :- | :- |')],
+  ] as [string, Place, string, string, Place?][])('pastes into %j at %j the text %j', (source, where, clip, expected, selected) => withApp(async app => {
+    for (const isPlain of [false, true]) {
+      await app.open(source);
+      await app.place(where, selected);
+      // Ctrl+Shift+V.
+      if (isPlain) await app.page.keyboard.down('Shift');
+      await app.paste(clip);
+      if (isPlain) await app.page.keyboard.up('Shift');
+      expect((await app.state()).text).toBe(expected);
+      await app.reopens(expected);
+      expect((await app.undo()).text).toBe(source);
+      expect((await app.redo()).text).toBe(expected);
+    }
+  }), 40000);
+
+  // With a format of its own the text is pasted as before.
+  it.concurrent.each([
+    ['<p>甲 <img src="https://a.b/c.png" alt="说明"> 乙</p>', 'text/html', '甲 ![说明](https://a.b/c.png "说明") 乙'], ['<b>x</b>', 'text/html', '**x**'],
+    ['{"mode":"js"}', 'vscode-editor-data', '\n\n```js\n x \n```'],
+  ])('pastes %j as %s', (data, type, expected) => withApp(async app => {
+    await app.open(line('hello'));
+    await app.place({ after: 'hello' });
+    await app.paste(' x ', { [type]: data });
+    expect((await app.state()).text).toBe(line('hello' + expected));
+  }), 30000);
+
+  // Copied in Croquill and pasted there.
+  it.concurrent.each(['![说明](a.png)', '![说明](a.png "题")', '甲 ![说明](a.png) 乙', '甲 ![说明](a.png "题") 乙', '|甲|乙|\n|:-|:-|'])('copies and pastes %j', text => withApp(async app => {
+    const source = `${text}\n\n尾\n`;
+    await app.open(source);
+    await app.page.keyboard.press('Control+a');
+    const copied = await app.copy();
+    for (const letter of '说明题') if (text.includes(letter)) expect(copied['text/plain'], letter).toContain(letter);
+    await app.place({ after: '尾' });
+    for (const key of ['Enter', '隔', 'Enter']) await app.press(key);
+    await app.paste(copied['text/plain'], copied);
+    // A copied table gets the default spelling.
+    expect((await app.state()).text).toBe(`${source}\n隔\n\n${source.replace('|甲|乙|\n|:-|:-|', '| 甲  | 乙  |\n| :- | :- |')}`);
+  }), 30000);
+
   // The marks for empty paragraphs are only for the writer. A block with half a tag keeps its spelling, also
   // when the number of blocks changes.
   it.concurrent.each([

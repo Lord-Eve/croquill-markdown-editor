@@ -2,6 +2,7 @@ import katex from 'katex';
 import { DOMSerializer } from '@milkdown/kit/prose/model';
 import { alertTitle, type AlertType } from './alerts';
 import { parsePositionedRichMarkdown } from './rich-markdown';
+import { withoutEmptyParagraphMarks } from './empty-paragraphs';
 import { splitFrontmatter } from './fidelity';
 import { allocateIds, customHeadingId, headingId } from './heading-anchors';
 import { headingAttributes, INLINE_OBJECT, inlineSyntaxSpans, type InlineSpan } from './inline-source';
@@ -394,7 +395,7 @@ export function renderMarkdownDom(doc: Document, container: HTMLElement, markdow
         if (node.kind === 'html' || node.type === 'html') {
           return sanitizeHtmlFragment(value, forCopy ? { exportDocument: doc } : { exportDocument: doc, sourceIds: htmlSourceIds });
         }
-        const el = element('pre', rawText(node, value).trimEnd());
+        const el = element('pre', withoutEmptyParagraphMarks(rawText(node, value)).trimEnd());
         const definition = /^\[\^([^\]]+)\]:/.exec(value);
         if (definition) note(definition[1]).target = el;
         return el;

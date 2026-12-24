@@ -21,6 +21,11 @@ export function matchesType(node: { type: string; ordered?: boolean | null; dept
   }
 }
 
+/** Whether a table is a header alone in the file (src/table-repair.ts). The editor shows an empty row below it, which
+ * is not written before there is something in it. */
+export const hasBareRow = (table: RichNode): boolean => !!table.attrs.headerOnly && table.childCount === 2 &&
+  table.child(1).content.content.every(cell => cell.childCount === 1 && isEmptyRichParagraph(cell.firstChild));
+
 /** What a list item shows in front of its text is only its place in the list around it, and the ID of
  * a heading comes from its text. Undone or moved nodes can still have other values. */
 const derived = (a: RichNode) => a.type.name === 'list_item' ? { label: a.attrs.label, listType: a.attrs.listType } :
@@ -36,6 +41,7 @@ function sameNodeMarkup(a: RichNode, b: RichNode): boolean {
   const { name } = a.type;
   if (name === 'heading') return a.attrs.level === b.attrs.level;
   if (name === 'footnote_definition') return a.attrs.label === b.attrs.label;
+  if (name === 'table') return hasBareRow(a) === hasBareRow(b);
   if (LISTS.has(name)) return a.hasMarkup(b.type, { ...b.attrs, spread: a.attrs.spread, ...derived(a) }, b.marks);
   return a.sameMarkup(b) || Mark.sameSet(a.marks, b.marks) && Object.keys(a.attrs).every(key => sameLines(a.attrs[key], b.attrs[key]));
 }

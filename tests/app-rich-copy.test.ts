@@ -528,6 +528,20 @@ describe('formatted clipboard copy and cut through the real app', () => {
     expect(await markdown()).toBe(original);
   });
 
+  // Work order 19. A broken tag makes the quote a protected block, which is shown as its source.
+  it.each(['>甲 <kbd>K</kbd>\n>\n>\n>\n>丙\n', '>[!TIP]\n>甲 <kbd>K</kbd>\n>\n>\n>\n>丙\n'])('copies the blank lines of a protected quote without marks: %j', async source => {
+    await open('* 首\n\n中  \n行\n\n' + source);
+    await selectRange('<kbd>', 3, '<kbd>', 3);
+    await page.keyboard.press('Space');
+    expect(await markdown()).toBe('* 首\n\n中  \n行\n\n' + source.replace('<kb', '<kb '));
+    await selectAllDoc();
+    const { html, plain } = await dispatchClipboard('copy');
+    expect(html).not.toMatch(/croquill-empty|[\uFDD0-\uFDEF]/);
+    expect(plain).not.toMatch(/croquill-empty|[\uFDD0-\uFDEF]/);
+    const lines = await page.evaluate(html => new DOMParser().parseFromString(html, 'text/html').querySelector('pre')!.textContent!.split('\n'), html);
+    expect(lines.map(line => line.replace(/^> (?=.)/, '>'))).toEqual(source.replace('<kb', '<kb ').trimEnd().split('\n'));
+  });
+
   it('does not intercept copy/cut during IME composition or inside raw HTML textarea', async () => {
     await open('甲**粗**乙\n');
     await selectRange('粗', 0, '粗', 1);
