@@ -1,16 +1,18 @@
 import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
+import { ITEM_START } from './draft-marks';
 import { EMPTY_PARAGRAPH_MARK as MARK, isEmptyParagraph } from './empty-paragraphs';
 import { hasEquivalentMarkdownBody, hasEquivalentMarkdownStructure, parseMarkdownAst, splitFrontmatter } from './fidelity';
 
 let marking = false;
 
 /** While this runs, the paragraph writer (src/html-break.ts) puts a mark where an empty paragraph
- * goes. A plain write, as for copied plain text, leaves blank lines at once. */
+ * goes. A plain write, as for copied plain text, leaves blank lines at once. The mark after the marker
+ * of a list item (src/empty-list.ts) only keeps the space there while the item is written. */
 export function withEmptyParagraphMarks(write: () => string): string {
   const previous = marking;
   marking = true;
   try {
-    const written = write();
+    const written = write().replaceAll(ITEM_START, '');
     // A last empty paragraph is the line after the final line ending.
     const last = written.length - MARK.length - 1;
     return written.endsWith(MARK + '\n') && (last === 0 || written[last - 1] === '\n') ? written.slice(0, -1) : written;
@@ -18,7 +20,9 @@ export function withEmptyParagraphMarks(write: () => string): string {
 }
 export const marksEmptyParagraphs = () => marking;
 
-export const isEmptyRichParagraph = (node: RichNode | null | undefined) => node?.type.name === 'paragraph' && !node.content.size;
+/** Spaces and tabs alone are not text to Markdown. Any other blank character is, e.g. a full-width space. */
+export const isEmptyRichParagraph = (node: RichNode | null | undefined) => node?.type.name === 'paragraph' &&
+  node.content.content.every(child => child.isText && !child.marks.length && /^[ \t]*$/.test(child.text!));
 
 /** The last child that is not an empty paragraph, or -1. */
 export function lastContentIndex(doc: RichNode): number {
@@ -55,7 +59,11 @@ export function withoutCaretParagraph(doc: RichNode, before: RichNode, source: s
     known = written === before.childCount - 1 - lastContentIndex(before);
     if (!known) caretParagraph(before.lastChild!);
   }
-  if (!takesCaretParagraph(doc) || known && takesCaretParagraph(before) && !caretParagraphs.has(doc.lastChild!)) return doc;
+  if (!takesCaretParagraph(doc)) return doc;
+  // One that is in the file stays there as long as nobody touches it, also when the text above it is a list
+  // now. A protected block would take in its blank line.
+  const isSame = doc.lastChild === before.lastChild && doc.child(lastContentIndex(doc)).type.name !== 'croquill_raw_block';
+  if (known && (isSame || takesCaretParagraph(before) && !caretParagraphs.has(doc.lastChild!))) return doc;
   caretParagraph(doc.lastChild!);
   return doc.copy(Fragment.fromArray(doc.content.content.slice(0, -1)));
 }
@@ -122,8 +130,8 @@ export function settleEmptyParagraphs(text: string, reference: string, eol: stri
   return accept(tagged) ? tagged : null;
 }
 
-/** The last resort, a freshly written document. When it differs from the editor in some other place
- * (e.g. a space at the end of a paragraph), blank lines are still judged by structure alone. */
+/** A freshly written document. When it differs from the editor in some other place, blank lines are
+ * still judged by structure alone. */
 export function settleWritten(text: string, eol: string, accept: (markdown: string) => boolean): string {
   return settleEmptyParagraphs(text, text, eol, accept) ?? settleEmptyParagraphs(text, text, eol, () => true)!;
 }

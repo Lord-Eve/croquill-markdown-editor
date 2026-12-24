@@ -5,8 +5,8 @@ import { dropIndicatorPlugin } from '@milkdown/kit/plugin/cursor';
 import { trailingConfig } from '@milkdown/kit/plugin/trailing';
 import { isImageFile } from './images';
 import { hasFileTransfer } from './file-drop';
-import { commandsCtx, editorViewCtx, nodesCtx, parserCtx, serializerCtx, remarkPluginsCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
-import { docSchema, emphasisKeymap, emphasisStarInputRule, emphasisUnderscoreInputRule, headingKeymap, wrapInHeadingInputRule, inlineCodeInputRule, inlineCodeKeymap, strongInputRule, strongKeymap } from '@milkdown/kit/preset/commonmark';
+import { commandsCtx, editorViewCtx, editorViewOptionsCtx, nodesCtx, parserCtx, serializerCtx, remarkPluginsCtx, remarkStringifyOptionsCtx } from '@milkdown/kit/core';
+import { docSchema, emphasisKeymap, emphasisStarInputRule, emphasisUnderscoreInputRule, headingKeymap, wrapInHeadingInputRule, inlineCodeInputRule, inlineCodeKeymap, strongInputRule, strongKeymap, syncListOrderPlugin } from '@milkdown/kit/preset/commonmark';
 import { insertTableCommand, strikethroughInputRule, strikethroughKeymap } from '@milkdown/kit/preset/gfm';
 import { imageBlockSchema } from '@milkdown/kit/component/image-block';
 import { $inputRule, $prose } from '@milkdown/kit/utils';
@@ -17,8 +17,8 @@ import { NodeSelection, Plugin, Selection, TextSelection, type Command, type Tra
 import type { EditorView as RichView } from '@milkdown/kit/prose/view';
 import { setBlockType, wrapIn } from '@milkdown/kit/prose/commands';
 import { wrapInList, liftListItem, sinkListItem } from '@milkdown/kit/prose/schema-list';
-import { closeHistory, undo as richUndo, redo as richRedo } from '@milkdown/kit/prose/history';
-import { Fragment, type Node as RichNode } from '@milkdown/kit/prose/model';
+import { closeHistory, isHistoryTransaction, undo as richUndo, redo as richRedo } from '@milkdown/kit/prose/history';
+import { Fragment, type Node as RichNode, type Slice } from '@milkdown/kit/prose/model';
 import { Prec, EditorState, EditorSelection, Transaction } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, undo, redo } from '@codemirror/commands';
@@ -32,12 +32,19 @@ import { applyRichSelectionFromRaw, applySourceSelectionFromRaw, captureModePosi
 import { handleHtmlBlockKey, htmlBlockPlugin, isFocusedHtmlSource, isHtmlSourceComposing, rawMarkdownBlock } from './raw-markdown';
 import { configureHtmlBreaks, handleHtmlBreakKey } from './html-break';
 import { handleShiftEnterSplit, splitAtLineBreak } from './line-break-split';
-import { retainMarkdown, sharedRichParser } from './markdown-ast';
+import { parseMarkdownAst, retainMarkdown, sharedRichParser } from './markdown-ast';
 import { deferredLayout } from './deferred-layout';
-import { blocksChanged, copyIndex, indexMarkdown, localMarkdown, type BlockIndex } from './local-markdown';
-import { matchesRichDocument, preserveUntouchedSource } from './untouched-source';
-import { caretParagraph, lastContentIndex, settleWritten, withEmptyParagraphMarks, withoutCaretParagraph } from './empty-paragraph-writer';
+import { blocksChanged, changedBlocks, compareBlocks, copyIndex, fragment, indexBlocks, indexMarkdown, localMarkdown, oldBlock, type BlockIndex, type BlockPlaces, type BlockWriter } from './local-markdown';
+import { markerCharacter, matchesRichDocument, preserveUntouchedSource, type PreserveOptions } from './untouched-source';
+import { writeBlocks, type Reach } from './block-by-block';
+import { haveSameLetters, withLineEnding } from './same-source';
+import { EMPTY_PARAGRAPH_MARK } from './empty-paragraphs';
+import { caretParagraph, isEmptyRichParagraph, lastContentIndex, settleEmptyParagraphs, settleWritten, withEmptyParagraphMarks, withoutCaretParagraph } from './empty-paragraph-writer';
+import { RESERVED, unmarkSpaces, writeSpaces } from './draft-marks';
+import { adoptMarks, markEdgeSpaces, publishDraft, referenceLeads, StandIns } from './draft-source';
+import { sameDocument } from './rich-match';
 import { isOrderedListEnter, splitOrderedListItem } from './list-enter';
+import { listLabelPlugin } from './list-labels';
 import { applyListOrders, listItemMarkers, planListMove, writeListMarkers, type ListMovePlan } from './list-markers';
 import { preserveTableSource } from './table-source';
 import { configureEmptyListItems, preserveEmptyListSource } from './empty-list';
@@ -47,7 +54,7 @@ import { highlightMark } from './highlight';
 import { configureInlineSource } from './inline-source-markdown';
 import { blockSpans, deleteHeadingAttribute, handleSourceArrow, handleSourceEnter, inlineSourcePlugin, insertOrEditLink, linkAtCoords, toggleInlineSyntax, visibleText } from './inline-source-view';
 import { customHeadingId, matchHeading } from './heading-anchors';
-import { INLINE_OBJECT, isOpenLinkClick } from './inline-source';
+import { guardLineStart, INLINE_OBJECT, isOpenLinkClick } from './inline-source';
 import { hasPlainExtension, preserveRenderedSource } from './rendered-source';
 import { configureTocFootnotes, footnoteInputRule, handleTocFootnoteKey, tocBlock, tocFootnotePlugin } from './toc-footnotes';
 import { richMarkdownTransforms } from './rich-markdown';
@@ -174,6 +181,12 @@ function handleHeadingStart(view: RichView, event: KeyboardEvent): boolean {
   return true;
 }
 
+/** The ranges of the top-level blocks of a text. */
+function blockRanges(text: string): { from: number; to: number }[] {
+  const { prefix, body } = splitFrontmatter(text);
+  return parseMarkdownAst(body).children.map(node => ({ from: prefix.length + node.position!.start.offset!, to: prefix.length + node.position!.end.offset! }));
+}
+
 /** Map pending text edits back to their original blocks, keeping list markers and whitespace. */
 function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, serialized: string, plainExtension = hasPlainExtension(raw)): string {
   if (!plainExtension && !/<[a-z]/i.test(raw)) return serialized;
@@ -193,6 +206,8 @@ function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, seri
       }
       return true;
     }
+    // At the start of a line, as with an underline below it, the text of a heading can start a block.
+    if (block.type.name === 'heading' && guardLineStart(next.textContent, next.textContent, true) !== next.textContent) return false;
     // A heading's generated ID can change together with its text. Compare its inline content.
     const from = block.content.findDiffStart(next.content), end = block.content.findDiffEnd(next.content);
     if (from == null || !end) return true;
@@ -201,8 +216,10 @@ function preserveInlineEdit(raw: string, before: RichNode, after: RichNode, seri
     if (!plainExtension && !blockSpans(block).some(span => span.html && span.from <= from && to <= span.to)) return false;
     const insert = next.textBetween(from, end.b + overlap, '\n', INLINE_OBJECT);
     if (/[\r\n]/.test(insert) || insert.includes(INLINE_OBJECT)) return false;
-    const segment = segmentsAt(before.resolve(pos + 1))?.find(segment =>
-      segment.kind === 'exact' && segment.pmFrom <= from && to <= segment.pmTo);
+    const segments = segmentsAt(before.resolve(pos + 1));
+    // A backslash that only protects a line may not be needed any more.
+    if (segments?.some(segment => segment.pmFrom === segment.pmTo)) return false;
+    const segment = segments?.find(segment => segment.kind === 'exact' && segment.pmFrom <= from && to <= segment.pmTo);
     if (!segment) return false;
     changes.push({ from: segment.rawFrom + from - segment.pmFrom, to: segment.rawFrom + to - segment.pmFrom, insert });
     return true;
@@ -215,6 +232,13 @@ import '@milkdown/crepe/theme/common/style.css';
 import '@milkdown/crepe/theme/frame.css';
 
 export type EditingMode = 'rich' | 'source';
+/** The writer's draft, when it differs from the published source `raw` (src/draft-source.ts). */
+interface Drafted { raw: string; draft: string }
+/** A document that was published, and what its source was. */
+interface KeptSource { doc: RichNode; text: string; drafted?: Drafted; index?: BlockIndex | null }
+/** An edit of block number `at` alone: what it was and what it became, each with its source. `isLocal`: nothing else
+ * in the file changed with it. */
+interface BlockStep { at: number; before: { node: RichNode; text: string }; after: { node: RichNode; text: string }; isLocal: boolean }
 const UNRELIABLE_ROUND_TRIP = '此文档的部分结构无法可靠往返转换，已保留原文并启用源码保护';
 export interface MarkdownSurfaceOptions {
   richRoot: HTMLElement;
@@ -243,6 +267,13 @@ export class MarkdownSurface {
   private sourceInput?: string;
   private richSnapshot?: RichNode;
   private richOriginDocument?: RichNode;
+  private drafted?: Drafted;
+  private plainFile = false; // The opened text contains characters that the draft uses as marks.
+  private plainDraft = false; // There is no draft: such characters are in the document now or were there before the last edit.
+  private standIns = new StandIns(text => this.parseRich(text));
+  private readonly settledLeads = new Map<string, string>();
+  private readonly readBack = new WeakMap<RichNode, boolean>();
+  /** The top-level blocks in the draft. */
   private blockIndex: BlockIndex | null = null;
   private originalRanges = new WeakMap<RichNode, string>();
   private releaseOrigin?: () => void;
@@ -262,6 +293,7 @@ export class MarkdownSurface {
   private replacementVersion = 0;
   private sourceUpdating = false;
   private richExactSources = new Map<string, string>();
+  private richExactDrafts = new Map<string, { doc: RichNode; drafted?: Drafted }>();
   private sourceExactSources = new Map<string, string>();
   private richContextVersion = '';
   private unreliableRich?: string;
@@ -269,7 +301,15 @@ export class MarkdownSurface {
   private richContexts = new Map<string, { base: string; origin: RichNode | undefined; originText: string; notice: string | null }>();
   /** Documents just before a step that changed blocks (Enter, a list Tab, a removed paragraph) or
    * wrote the whole document, and their published source, for an exact undo. The newest is first. */
-  private richEnterSources: { doc: RichNode; text: string; index: BlockIndex | null }[] = [];
+  private richEnterSources: KeptSource[] = [];
+  /** The last edits of single blocks. The newest is first, too. */
+  private blockSteps: BlockStep[] = [];
+  /** Whether steps were undone or redone since the last publish. */
+  private hasTravelled = false;
+  /** The document that is being written: that of the editor, with known blocks in the place of equal ones. */
+  private toWrite: RichNode | undefined;
+  /** Whether only the changed blocks were written the last time. */
+  private wroteLocally = false;
   private numberListEnter = false;
   private listMovePlan: { doc: RichNode; block: number; blockPos: number; plan: ListMovePlan } | undefined;
   private linkHintShown = false;
@@ -415,7 +455,7 @@ export class MarkdownSurface {
     this.richSnapshot = undefined;
     this.blockIndex = null;
     this.releaseOrigin?.(); this.releaseOrigin = undefined;
-    this.richExactSources.clear(); this.sourceExactSources.clear(); this.richContexts.clear(); this.richContextVersion = '';
+    this.richExactSources.clear(); this.richExactDrafts.clear(); this.sourceExactSources.clear(); this.richContexts.clear(); this.richContextVersion = '';
     this.safetyReason = detectUnsafeMarkdown(markdownText);
     this.clearHeadingCache();
     this.source?.destroy();
@@ -512,25 +552,33 @@ export class MarkdownSurface {
           if (context) { this.richInput = context.base; this.richOriginDocument = context.origin; this.setOriginText(context.originText); this.richNotice = context.notice; }
           this.richContextVersion = version;
         }
-        const exact = this.richExactSources.size ? this.richExactSources.get(JSON.stringify(document.toJSON())) : undefined;
-        const original = exact === undefined && this.richOriginDocument?.eq(document) ? this.richOriginText : undefined;
-        const known = exact === undefined && original === undefined ? this.richEnterSources.find(entry => entry.doc.eq(document)) : undefined;
+        const key = this.richExactSources.size ? JSON.stringify(document.toJSON()) : '', exact = this.richExactSources.get(key);
+        const original = exact === undefined && this.richOriginDocument && sameDocument(this.richOriginDocument, document) ? this.richOriginText : undefined;
+        // Only the numbers shown in a list or the IDs of headings can have changed. The source has neither.
+        const present: KeptSource = { doc: this.richSnapshot, text: this.raw, drafted: this.drafted, index: this.blockIndex };
+        const known = exact === undefined && original === undefined ? [present, ...this.richEnterSources].find(({ doc }) => sameDocument(doc, document)) : undefined;
         const restored = exact ?? original ?? known?.text;
-        if (!changedContext && blocksChanged(this.richSnapshot, document)) this.keepSource();
+        // A step that is undone can be redone, and has to give the same source again.
+        if (!changedContext && (blocksChanged(this.richSnapshot, document) || this.hasTravelled && !this.isOneStep(document))) this.keepSource();
         if (restored !== undefined) {
-          this.raw = restored;
-          // The block index of a known source was kept with it: no reparse of a long document.
-          this.blockIndex = known?.index ? this.restoreIndex(known.index, restored, document) : this.indexPublished(restored, document);
+          this.returnTo(document, { text: restored, ...known ?? this.richExactDrafts.get(key) ?? { doc: this.richOriginDocument } });
         } else {
           if (changedContext) this.blockIndex = null;
-          this.raw = this.serializeRich();
+          const next = this.hasTravelled && !changedContext ? this.startFromNearest(document) : document, step = this.singleStep(next);
+          this.raw = this.writeRich(next);
+          if (next !== document) {
+            if (!this.plainDraft) this.adoptDocument(document, next);
+            if (this.blockIndex?.caret) caretParagraph(document.lastChild!);
+          }
           if (this.listMovePlan?.doc === document) this.writeListMovePlan(document, this.listMovePlan);
+          if (step) this.rememberStep(step, document);
         }
         this.richSnapshot = document;
         this.richInput = this.raw;
         this.cancelRichTimer();
         this.publishChange(this.raw);
       }
+      this.hasTravelled = false;
     }
     return this.raw;
   }
@@ -791,12 +839,13 @@ export class MarkdownSurface {
     // Raw HTML owns its trailing separator. After joining, inherit the one
     // following the removed paragraph (including a missing final newline).
     return handleBlockBoundary(view, event, paragraph => {
-      const raw = this.getMarkdown(), { $from } = view.state.selection;
-      const i = $from.index(0), ranges = this.blockIndex?.ranges;
+      this.getMarkdown();
+      const { $from } = view.state.selection;
+      const i = $from.index(0), ranges = this.blockIndex?.ranges, draft = this.draft;
       if ($from.depth === 1 && ranges?.[i]) {
-        const { from, to } = ranges[i];
+        const { from, to } = ranges[i], text = unmarkSpaces(this.standIns.expand(draft.slice(from, to)));
         // The source of an empty paragraph can be a `<br />` line. That is its spelling, not text.
-        return { text: paragraph.childCount ? raw.slice(from, to) : '', tail: raw.slice(to, ranges[i + 1]?.from).match(/^[\r\n \t]*/)![0] };
+        return { text: isEmptyRichParagraph(paragraph) ? '' : text, tail: draft.slice(to, ranges[i + 1]?.from).match(/^[\r\n \t]*/)![0] };
       }
       const text = paragraph.content.content.every(child => child.isText && !child.marks.length) ? paragraph.textContent :
         this.writeRichBody(view.state.doc.type.create(null, paragraph)).replace(/\n$/, '');
@@ -810,14 +859,14 @@ export class MarkdownSurface {
    * list's own numbering style, and the source before Enter is kept for an exact undo. */
   private handleOrderedListEnter(view: RichView, event: KeyboardEvent, next: () => boolean): boolean {
     if (!isOrderedListEnter(view, event)) return next();
-    const before = view.state.doc, text = this.getMarkdown(), index = this.blockIndex && copyIndex(this.blockIndex);
+    const before = view.state.doc, text = this.getMarkdown(), { drafted } = this, index = this.blockIndex && copyIndex(this.blockIndex);
     let handled = next();
     if (!handled && splitOrderedListItem(view)) {
       event.preventDefault();
       handled = true;
     }
     if (view.state.doc !== before) {
-      this.richEnterSources = [{ doc: before, text, index }, ...this.richEnterSources.slice(0, 15)];
+      this.keep({ doc: before, text, drafted, index });
       this.numberListEnter = true;
       try { this.getMarkdown(); } finally { this.numberListEnter = false; }
     }
@@ -844,7 +893,7 @@ export class MarkdownSurface {
     const { state } = view, itemType = state.schema.nodes.list_item;
     const command = lift ? liftListItem(itemType) : sinkListItem(itemType);
     if (!command(state)) return false;
-    const text = this.getMarkdown(), before = view.state.doc, index = this.blockIndex && copyIndex(this.blockIndex);
+    const text = this.getMarkdown(), before = view.state.doc, { drafted } = this, index = this.blockIndex && copyIndex(this.blockIndex);
     let tr: ProseTransaction | undefined;
     command(view.state, transaction => { tr = transaction; });
     if (!tr) return false;
@@ -859,20 +908,20 @@ export class MarkdownSurface {
     }
     view.dispatch(tr);
     if (view.state.doc !== before) {
-      this.richEnterSources = [{ doc: before, text, index }, ...this.richEnterSources.slice(0, 15)];
+      this.keep({ doc: before, text, drafted, index });
       if (plan?.markers.size) this.listMovePlan = { doc: view.state.doc, block, blockPos, plan };
       try { this.getMarkdown(); } finally { this.listMovePlan = undefined; }
     }
     return true;
   }
 
-  /** The published source of top-level block `block`, from the start of its first line. */
+  /** The draft of top-level block `block`, from the start of its first line. */
   private blockSource(block: number): { text: string; at: number } | null {
-    const range = this.blockIndex?.ranges[block];
+    const range = this.blockIndex?.ranges[block], { draft } = this;
     if (!range || range.blocked) return null;
-    const at = Math.max(this.raw.lastIndexOf('\n', range.from - 1), this.raw.lastIndexOf('\r', range.from - 1)) + 1;
-    if (!/^[ \t]*$/.test(this.raw.slice(at, range.from))) return null;
-    return { text: this.raw.slice(at, range.to), at };
+    const at = Math.max(draft.lastIndexOf('\n', range.from - 1), draft.lastIndexOf('\r', range.from - 1)) + 1;
+    if (!/^[ \t]*$/.test(draft.slice(at, range.from))) return null;
+    return { text: draft.slice(at, range.to), at };
   }
 
   /** Write the planned list markers into the just published source of one block. Only that
@@ -887,20 +936,68 @@ export class MarkdownSurface {
     const candidate = writeListMarkers(source.text, source.at, current, plan);
     if (!kept || candidate === source.text) return;
     try {
-      const parsed = this.crepe!.editor.action(ctx => ctx.get(parserCtx)(candidate));
-      if (!matchesRichDocument(parsed, doc.copy(Fragment.from(node)))) return;
+      if (!matchesRichDocument(this.parseRich(candidate), doc.copy(Fragment.from(node)))) return;
     } catch { return; }
-    const delta = candidate.length - source.text.length, { ranges } = this.blockIndex;
-    this.raw = this.raw.slice(0, source.at) + candidate + this.raw.slice(source.at + source.text.length);
+    const delta = candidate.length - source.text.length, index = copyIndex(this.blockIndex), { ranges } = this.blockIndex, { draft } = this;
     ranges[block].to += delta;
     for (let i = block + 1; i < ranges.length; i++) { ranges[i].from += delta; ranges[i].to += delta; }
+    const text = this.publish(draft.slice(0, source.at) + candidate + draft.slice(source.at + source.text.length));
+    if (text === null) this.blockIndex = index;
+    else this.raw = text;
   }
 
-  /** A kept block index for a restored source; the restored document is equal to the one it was made for. */
-  private restoreIndex(index: BlockIndex, text: string, doc: RichNode): BlockIndex {
-    const copy = copyIndex(index);
-    if (copy.caret) caretParagraph(doc.lastChild!);
-    if (text === this.richOriginText) doc.forEach((node, _offset, i) => { if (copy.ranges[i].origin !== null) this.originalRanges.set(node, copy.ranges[i].origin!); });
+  /** Take over the source that a document had before. `from` is that document, or none when it is not known.
+   * `document` is equal to it. */
+  private returnTo(document: RichNode, { doc: from, text, drafted, index }: Partial<KeptSource> & { text: string }): void {
+    this.raw = text;
+    this.drafted = drafted;
+    this.plainDraft = !this.markedDocument(document);
+    if (from && !this.plainDraft) this.adoptDocument(document, from);
+    // The block index of a known source was kept with it: no reparse of a long document.
+    this.blockIndex = index ? this.restoreIndex(index, document) : this.indexPublished(this.draft, document);
+  }
+
+  /** Several steps can be undone or redone before the next publish. Then the last published document does not
+   * have what came back, but an older one that was kept does. Publish the one that is closest to `document`
+   * once more, so that only the other differences have to be written, and then every step of a single block
+   * that is known. Returns `document` with the blocks of the last one where they are equal. */
+  private startFromNearest(document: RichNode): RichNode {
+    let nearest = this.compareWith(document), kept: KeptSource | undefined;
+    if (nearest.cost > 1) for (const entry of this.richEnterSources) {
+      const other = entry.index && entry.doc.sameMarkup(document) ? this.compareWith(document, entry) : nearest;
+      if (other.cost < nearest.cost) { nearest = other; kept = entry; }
+    }
+    const goTo = (doc: RichNode) => { this.richSnapshot = doc; this.richInput = this.raw; };
+    if (kept) { this.returnTo(kept.doc, kept); goTo(kept.doc); }
+    const next = nearest.reuse();
+    let left = nearest.changed?.length ?? 0;
+    for (const at of nearest.changed ?? []) {
+      const doc = next.copy(this.richSnapshot!.content.replaceChild(at, next.child(at)));
+      if (left < 2 || !this.isOneStep(doc)) continue;
+      this.raw = this.writeRich(doc);
+      goTo(doc);
+      left--;
+      if (!this.wroteLocally) break;
+    }
+    return next;
+  }
+
+  /** What lies between a published document and `document`. A block with a known way from one to the other costs
+   * least. */
+  private compareWith(document: RichNode, from?: KeptSource) {
+    const way = compareBlocks(from?.doc ?? this.richSnapshot!, document), { changed } = way;
+    const known = changed && changed.length < 9 ? changed.filter(at => {
+      const source = this.sourceOf(at, from);
+      return source !== undefined && this.recall(document.child(at), source, at, this.localSteps) !== undefined;
+    }).length : 0;
+    return { ...way, cost: way.distance + 100 * Math.ceil(way.distance - known) };
+  }
+
+  /** A kept block index for the restored draft; the restored document is equal to the one it was made for. */
+  private restoreIndex(index: BlockIndex, doc: RichNode): BlockIndex {
+    const copy = copyIndex(index), drafted = this.draftedDocument(doc);
+    if (copy.caret) for (const { lastChild } of [doc, drafted]) caretParagraph(lastChild!);
+    if (this.draft === this.richOriginText) drafted.forEach((node, _offset, i) => { if (copy.ranges[i].origin !== null) this.originalRanges.set(node, copy.ranges[i].origin!); });
     return copy;
   }
 
@@ -912,9 +1009,10 @@ export class MarkdownSurface {
     if (!i || view.state.doc.child(i - 1).type.name !== 'paragraph' || !view.state.doc.child(i - 1).childCount) return false;
     // Once joined, the second paragraph's source indentation is ordinary text.
     // Put it in the same undo step, so the editor and the saved file agree.
-    const raw = this.getMarkdown(), range = this.blockIndex?.ranges[i];
+    this.getMarkdown();
+    const range = this.blockIndex?.ranges[i];
     if (!range) return false;
-    const indent = /(?:^|[\r\n])([ \t]+)$/.exec(raw.slice(Math.max(0, range.from - 4), range.from))?.[1];
+    const indent = /(?:^|[\r\n])([ \t]+)$/.exec(this.draft.slice(Math.max(0, range.from - 4), range.from))?.[1];
     if (!indent) return false;
     const boundary = $from.before(1);
     view.dispatch(view.state.tr.join(boundary).insertText(indent, boundary - 1).scrollIntoView());
@@ -923,26 +1021,88 @@ export class MarkdownSurface {
   }
 
   /** Remember the source of the last published document for an exact undo. */
-  private keepSource(): void {
-    const doc = this.richSnapshot;
-    if (!doc) return;
-    this.richEnterSources = [{ doc, text: this.raw, index: this.blockIndex && copyIndex(this.blockIndex) },
-      ...this.richEnterSources.filter(entry => entry.doc !== doc).slice(0, 15)];
+  private keepSource(index = this.blockIndex && copyIndex(this.blockIndex)): void {
+    if (this.richSnapshot) this.keep({ doc: this.richSnapshot, text: this.raw, drafted: this.drafted, index });
+  }
+
+  /** Keep a published document. Undone steps bring equal ones back, which must not take the place of others.
+   * There are 16 of a long document and more of a short one. */
+  private keep(kept: KeptSource): void {
+    let size = 0;
+    this.richEnterSources = [kept, ...this.richEnterSources.filter(({ doc }) => !sameDocument(doc, kept.doc))]
+      .filter(({ text }, i) => (size += text.length) < 5_000_000 && i < 200 || i < 16);
+  }
+
+  /** The source of block number `at` in the draft, or in that of a document that was kept. */
+  private sourceOf(at: number, kept?: KeptSource): string | undefined {
+    const range = this.plainDraft ? undefined : (kept ? kept.index : this.blockIndex)?.ranges[at];
+    const draft = !kept ? this.draft : kept.drafted?.raw === kept.text ? kept.drafted.draft : kept.text;
+    return range && this.standIns.expand(draft.slice(range.from, range.to));
+  }
+
+  /** The block that is the only one to change on the way to `document`, with the source it has before. */
+  private singleStep(document: RichNode): Pick<BlockStep, 'at' | 'before'> | undefined {
+    const { first: at, oldEnd, newEnd } = changedBlocks(this.richSnapshot!, document);
+    const text = oldEnd - at === 1 && newEnd - at === 1 ? this.sourceOf(at) : undefined;
+    return text === undefined ? undefined : { at, before: { node: this.richSnapshot!.child(at), text } };
+  }
+
+  /** Whether an edit of one block is all that lies between the last published document and this one, and the
+   * sources on both sides are known. */
+  private isOneStep(document: RichNode): boolean {
+    const near = compareBlocks(this.richSnapshot!, document).reuse(), step = this.singleStep(near);
+    return !!step && this.recall(near.child(step.at), step.before.text, step.at, this.localSteps) !== undefined;
+  }
+
+  private get localSteps(): BlockStep[] { return this.blockSteps.filter(({ isLocal }) => isLocal); }
+
+  /** Remember what such a step made of the block. */
+  private rememberStep({ at, before }: Pick<BlockStep, 'at' | 'before'>, document: RichNode): void {
+    const text = this.sourceOf(at);
+    if (text === undefined || text === before.text || text.length + before.text.length > 1_000_000) return;
+    // As a part of the draft a text would keep all of that in memory. That before the edit is mostly there since the last one.
+    const copy = (text: string) => JSON.parse(JSON.stringify(text)) as string, last = this.blockSteps[0]?.after.text;
+    const step = { at, before: { ...before, text: last === before.text ? last : copy(before.text) }, after: { node: document.child(at), text: copy(text) }, isLocal: this.wroteLocally };
+    let size = text.length;
+    this.blockSteps = [step, ...this.blockSteps].filter(({ before }, i) => (size += before.text.length) < 1_000_000 && i < 500);
+  }
+
+  /** The source that block number `at` had when it was like `block` before. The document does not tell how a
+   * line break is spelled, that a line has no backslash in front of it, or that code is indented. Another block
+   * can read the same and be spelled differently, so this goes from the source `present`, which the block has
+   * now, back or forward again step by step. */
+  private recall(block: RichNode, present: string, at: number, all = this.blockSteps): string | undefined {
+    if (isEmptyRichParagraph(block) || !all.some(({ before, after }) => sameDocument(before.node, block) || sameDocument(after.node, block))) return undefined;
+    const search = (steps: BlockStep[]) => {
+      const seen = new Set([present]);
+      for (const source of seen) for (const { before, after } of steps) for (const [from, to] of [[after, before], [before, after]]) {
+        if (from.text !== source) continue;
+        if (sameDocument(to.node, block)) return to.text;
+        seen.add(to.text);
+      }
+      return undefined;
+    };
+    // Two blocks can have the same source at present. The steps of the one in this place come first. That of an
+    // empty paragraph is nothing but the lines between its neighbours, so it is only known by its place.
+    return search(all.filter(step => step.at === at)) ?? (present ? search(all) : undefined);
   }
 
   private setOriginText(text: string): void {
+    this.blockSteps = [];
     this.releaseOrigin?.();
     this.releaseOrigin = retainMarkdown(splitFrontmatter(text).body);
     this.richOriginText = text;
+    this.plainFile = this.plainDraft = RESERVED.test(text);
     this.finalLineEnding = text ? /[\r\n][ \t]*$/.test(text) : undefined;
     this.originalRanges = new WeakMap();
   }
 
-  private indexPublished(text: string, doc: RichNode) {
-    const index = indexMarkdown(text, doc);
+  private indexPublished(draft: string, doc: RichNode, places?: BlockPlaces) {
+    const drafted = this.draftedDocument(doc), index = indexMarkdown(draft, drafted) ?? (places ? indexBlocks(draft, drafted, places) : null);
     if (!index) return null;
-    const original = text === this.richOriginText;
-    doc.forEach((node, _offset, i) => {
+    if (index.caret) caretParagraph(doc.lastChild!);
+    const original = draft === this.richOriginText;
+    drafted.forEach((node, _offset, i) => {
       const range = index.ranges[i];
       if (original) this.originalRanges.set(node, range.origin!);
       else range.origin = this.originalRanges.get(node) ?? null;
@@ -950,53 +1110,293 @@ export class MarkdownSurface {
     return index;
   }
 
-  private serializeRich(): string {
-    const doc = this.richView().state.doc;
-    const parse = (text: string) => this.crepe!.editor.action(ctx => ctx.get(parserCtx)(text));
-    const options = {
-      numberInsertedListItems: this.numberListEnter, lineEnding: this.richDefaultNewline, finalLineEnding: this.finalLineEnding,
-    };
-    if (this.richSnapshot && this.blockIndex && !this.forceFullSerialization) {
-      const local = localMarkdown(this.blockIndex, this.raw, this.richSnapshot, doc,
-        (before, after, old, origin, extensions) => {
-          const block = after.firstChild;
-          // For a single unadorned paragraph there are no container bytes to restore.
-          // localMarkdown still reparses it and checks both boundaries before publishing.
-          if (before.childCount === 1 && after.childCount === 1 && before.firstChild?.type.name === 'paragraph' &&
-              block?.type.name === 'paragraph' && block.childCount === 1 && block.firstChild?.isText &&
-              before.firstChild.textContent === old && /^[\p{L}\p{N} ，。！？、]+$/u.test(block.textContent)) return block.textContent;
-          const written = this.serializeRichDocument(after, old, origin, this.writeRichBody(after));
-          return preserveUntouchedSource(old, preserveInlineEdit(old, before, after, written, extensions), before, after, () => true, options);
-        },
-        parse, options);
-      if (local !== null) return local;
-      this.keepSource();
+  private get draft(): string { return !this.plainDraft && this.drafted?.raw === this.raw ? this.drafted.draft : this.raw; }
+
+  /** The document with marks for the draft, or null when it contains the characters used for them. */
+  private markedDocument(doc: RichNode): RichNode | null { return this.plainFile ? null : markEdgeSpaces(doc, this.richOriginDocument); }
+
+  /** The document as the draft has it. */
+  private draftedDocument(doc: RichNode): RichNode {
+    const marked = this.plainDraft ? null : this.markedDocument(doc);
+    return marked ? this.standIns.apply(marked) : doc;
+  }
+
+  /** An undone step brought `document` back. What is known of the blocks of the equal document `from`
+   * holds for its blocks, too. */
+  private adoptDocument(document: RichNode, from: RichNode): void {
+    adoptMarks(document, from, (block, same) => {
+      this.standIns.adopt(block, same);
+      const origin = this.originalRanges.get(same);
+      if (origin !== undefined) this.originalRanges.set(block, origin);
+    });
+  }
+
+  /** The text for the file from a draft, or null when a placeholder or a mark is left in it. The block
+   * index belongs to that draft. */
+  private publish(draft: string): string | null {
+    const text = this.plainDraft ? draft : publishDraft(draft, this.standIns, this.settledLeads, () => this.blockIndex?.ranges ?? blockRanges(draft));
+    if (text === null || text.includes(EMPTY_PARAGRAPH_MARK)) return null;
+    this.drafted = text === draft ? undefined : { raw: text, draft };
+    this.standIns.prune([draft, ...[...this.richEnterSources, ...this.richExactDrafts.values()].map(entry => entry.drafted?.draft ?? '')]);
+    return text;
+  }
+
+  /** Milkdown's parser keeps the nodes it has open when it fails, e.g. at a reference link, and puts the
+   * next document inside of them. Further runs close them one by one. */
+  private parseRich(text: string): RichNode {
+    return this.crepe!.editor.action(ctx => {
+      const parse = ctx.get(parserCtx);
+      try { return parse(text); } catch (error) {
+        for (let depth = 0; depth < 100; depth++) try { parse(''); break; } catch { /* Not the last one. */ }
+        throw error;
+      }
+    });
+  }
+
+  /** Whether a block comes back from its own fresh Markdown, with a paragraph after it. */
+  private readsBack(block: RichNode): boolean {
+    let result = this.readBack.get(block);
+    if (result === undefined) {
+      const { schema } = block.type, doc = schema.topNodeType.create(null, [block, schema.nodes.paragraph.create(null, schema.text('.'))]);
+      try { result = matchesRichDocument(this.parseRich(this.writeRichBody(doc)), doc); } catch { result = false; }
+      this.readBack.set(block, result);
     }
-    // Without any text the file is empty.
-    if (lastContentIndex(doc) < 0) {
-      const { prefix } = splitFrontmatter(this.raw);
-      this.blockIndex = this.indexPublished(prefix, doc);
-      return prefix;
-    }
-    const serialized = this.serializeRichDocument(doc, this.richInput ?? this.raw, this.richOriginText);
-    const accepts = (candidate: string) => {
-      try { return matchesRichDocument(parse(splitFrontmatter(candidate).body), doc); } catch { return false; }
-    };
-    let result: string | undefined;
-    // A brand-new untitled document has no opening bytes and uses the writer's default ending.
-    if (this.richSnapshot && (this.raw || this.richOriginText || !this.options.isUntitled?.())) {
-      const inline = preserveInlineEdit(this.raw, this.richSnapshot, doc, serialized);
-      result = inline !== serialized && accepts(inline) ? inline :
-        preserveUntouchedSource(this.raw, serialized, this.richSnapshot, doc, accepts, options);
-    }
-    result ??= settleWritten(serialized, this.richDefaultNewline, accepts);
-    this.blockIndex = this.indexPublished(result, doc);
     return result;
+  }
+
+  /** The Markdown of the editor document. A mistake in the code that keeps its old spelling must not keep
+   * the text out of the file: the document is written anew then. */
+  private writeRich(doc: RichNode): string {
+    this.toWrite = doc;
+    this.wroteLocally = false;
+    try { return this.serializeRich(); } catch (error) {
+      console.error(error);
+      this.plainDraft = true;
+      this.drafted = undefined;
+      this.blockIndex = null;
+      const { prefix } = splitFrontmatter(this.raw);
+      return settleWritten(this.serializeRichDocument(doc, prefix, prefix, this.writeWholeBody(doc, doc, prefix)), this.richDefaultNewline, () => true);
+    } finally { this.toWrite = undefined; }
+  }
+
+  private serializeRich(withoutDraft = false): string {
+    const doc = this.toWrite ?? this.richView().state.doc;
+    // Characters used as marks in one of the two documents turn the draft off for both.
+    const [marked, last] = [doc, this.richSnapshot].map(either => either && this.markedDocument(either));
+    this.plainDraft = withoutDraft || !marked || last === null;
+    const [after, before] = this.plainDraft ? [doc, this.richSnapshot] : [marked!, last!];
+    // The sources of earlier blocks are parts of a draft.
+    const recall = (block: RichNode, present?: string) => {
+      const at = this.plainDraft || !before ? -1 : after.content.content.indexOf(block);
+      if (at < 0) return undefined;
+      if (present !== undefined) return this.recall(doc.child(at), this.standIns.expand(present), at);
+      // One of several blocks that the edit made of one.
+      const { first, oldEnd } = changedBlocks(before!, after), source = oldEnd - first === 1 ? this.sourceOf(first) : undefined;
+      return source === undefined ? undefined : this.recall(doc.child(at), source, first);
+    };
+    const options: PreserveOptions = {
+      numberInsertedListItems: this.numberListEnter, lineEnding: this.richDefaultNewline, finalLineEnding: this.finalLineEnding, file: this.raw, recall,
+    };
+    if (withoutDraft) this.blockIndex = null; // It belongs to the draft already that did not work out.
+    const writer: BlockWriter = {
+      parse: text => this.parseRich(text),
+      readsBack: block => this.readsBack(block),
+      whole: (text, block) => {
+        const written = this.writeRichBody(doc.copy(Fragment.from(block)));
+        return haveSameLetters(text, written) ? text : this.settled(written);
+      },
+      standIns: this.standIns,
+      serialize: (before, after, old, origin, extensions) => {
+        const block = after.firstChild, known = before.childCount === 1 && after.childCount === 1 ? recall(block!, old) : undefined;
+        if (known !== undefined) return known;
+        // For a single unadorned paragraph there are no container bytes to restore.
+        // localMarkdown still reparses it and checks both boundaries before publishing.
+        if (before.childCount === 1 && after.childCount === 1 && before.firstChild?.type.name === 'paragraph' &&
+            block?.type.name === 'paragraph' && block.childCount === 1 && block.firstChild?.isText &&
+            before.firstChild.textContent === old && /^[\p{L}\p{N} \uFDD0-\uFDD4，。！？、]+$/u.test(block.textContent)) return block.textContent;
+        const written = this.serializeRichDocument(after, old, origin, this.writeRichBody(after));
+        return preserveUntouchedSource(old, preserveInlineEdit(old, before, after, written, extensions), before, after, () => true, options) ??
+          settleWritten(written, this.richDefaultNewline, () => true);
+      },
+    };
+    if (before && this.blockIndex && !this.plainDraft && !this.forceFullSerialization) {
+      // The way back from a change of a single block is known (`singleStep`).
+      const { first, oldEnd } = changedBlocks(before, after), isOne = oldEnd - first === 1 && !isEmptyRichParagraph(before.child(first));
+      const index = oldEnd > first && !isOne ? copyIndex(this.blockIndex) : null;
+      const local = localMarkdown(this.blockIndex, this.draft, before, after, writer, options);
+      if (local !== null) {
+        if (index) this.keepSource(index);
+        const published = this.publish(local);
+        this.wroteLocally = published !== null;
+        return published ?? this.serializeRich(true);
+      }
+    }
+    if (!this.forceFullSerialization) this.keepSource();
+    // Without any text the file is empty.
+    const { text, places }: { text: string; places?: BlockPlaces } = lastContentIndex(doc) < 0 ? { text: splitFrontmatter(this.raw).prefix } :
+      this.serializeWhole(before, after, writer, options);
+    this.blockIndex = this.indexPublished(text, doc, places);
+    const published = this.publish(text);
+    if (published !== null) return published;
+    if (!withoutDraft) return this.serializeRich(true);
+    this.blockIndex = null; // It is for the text with the marks.
+    return settleWritten(text, this.richDefaultNewline, () => true);
+  }
+
+  /** The draft of the whole document, for edits that cannot be checked in their own place. `places`: where
+   * the blocks are, when a parser would not divide it into those of the editor. */
+  private serializeWhole(before: RichNode | undefined, after: RichNode, writer: BlockWriter, options: PreserveOptions): { text: string; places?: BlockPlaces } {
+    const { draft, standIns } = this, hide = (doc: RichNode) => this.plainDraft ? doc : standIns.apply(doc), eol = this.richDefaultNewline;
+    // What the edit starts from. A broken block that was edited has its own source there. Such a source
+    // can take in the blocks below it for the parser, so there is a second try with the stand-in.
+    const bases = before && !this.plainDraft ? [standIns.reveal(draft, before, after)] : [];
+    if (bases[0]?.draft !== draft) bases.push({ draft, doc: hide(before ?? after) });
+    // The block in the place of a broken one is most likely still broken.
+    if (bases.length > 1) this.addStandIns(before, after, writer);
+    // Without a draft the source itself is what the blocks are in.
+    const index = this.plainDraft ? before && indexMarkdown(draft, before, true) : this.blockIndex;
+    if (before && index) this.hideProtectedLists({ before, draft, index }, after, writer);
+    const read = new Map<string, RichNode | null>();
+    let target = hide(after);
+    const accepts = (candidate: string) => {
+      if (!read.has(candidate)) {
+        let parsed: RichNode | null = null;
+        try { parsed = writer.parse(splitFrontmatter(candidate).body); } catch { /* Not a document. */ }
+        read.set(candidate, parsed);
+      }
+      const parsed = read.get(candidate);
+      return !!parsed && matchesRichDocument(parsed, target);
+    };
+    let written = '';
+    const write = () => {
+      written = this.writeWholeBody(target, this.richSnapshot ? this.draftedDocument(this.richSnapshot) : target, draft);
+      return bases.map(base => this.serializeRichDocument(target, this.richInput === undefined || this.richInput === this.raw ? base.draft : this.richInput,
+        this.richOriginText, written));
+    };
+    let serialized = write();
+    // A brand-new untitled document has no opening bytes and uses the writer's default ending.
+    const keeps = before && !!(this.raw || this.richOriginText || !this.options.isUntitled?.());
+    const attempt = () => {
+      if (!keeps) return settleEmptyParagraphs(serialized[0], serialized[0], eol, accepts);
+      for (const [i, { draft, doc }] of bases.entries()) {
+        const inline = preserveInlineEdit(draft, doc, target, serialized[i]);
+        const result = inline !== serialized[i] && accepts(inline) ? inline : preserveUntouchedSource(draft, serialized[i], doc, target, accepts, options);
+        if (result !== null) return result;
+      }
+      return null;
+    };
+    const texts = new Map<RichNode, string>();
+    /** Block by block. Every changed block has to read back on its own, or it is written anew. */
+    const byBlocks = (reach: Reach, accept: (markdown: string) => boolean) => {
+      if (!keeps || !index) return null;
+      const { text, find } = writeBlocks({ draft, index, before, after, reach, lineEnding: eol, finalLineEnding: options.finalLineEnding,
+        count: withoutCaretParagraph(target, hide(before), draft).childCount, expand: text => standIns.expand(text), write: (i, isAnew) => {
+          const block = after.child(i), known = standIns.textOf(block) ?? texts.get(block);
+          if (known !== undefined) return known;
+          // A list right below code can have a tag in its empty first item there.
+          const doc = target.child(i) === block ? after : target;
+          const kept = isAnew ? null : this.writeBlock(doc, i, writer, { before, draft, index });
+          const text = kept !== null && this.reads(kept, doc.child(i)) ? kept : this.writeBlock(doc, i, writer);
+          texts.set(block, text);
+          return text;
+        } });
+      const settled = settleEmptyParagraphs(text, text, eol, accept);
+      return settled === null ? null : { text: settled, places: find(settled) };
+    };
+    let result = attempt();
+    for (const adapt of [() => this.addStandIns(before, after, writer), () => !this.plainDraft && standIns.tagItemsBelowCode(after, before)]) {
+      if (result !== null || !adapt()) continue;
+      target = hide(after);
+      serialized = write();
+      result = attempt();
+    }
+    for (const reach of [[0, 0], [0, 1], [1, 0], [1, 1], [2, 2]] as const) result ??= byBlocks(reach, accepts)?.text ?? null;
+    return result !== null ? { text: result } : this.serializeAnew(serialized.at(-1)!, written, accepts, () => byBlocks([0, 0], () => true));
+  }
+
+  /** The last resort: a freshly written document, if that at least reads back as the editor shows it. If not
+   * even that does, the untouched blocks keep their source. `written` is what the stock writer makes of the
+   * document. A text that has not all of its letters, or more of them, is never used. */
+  private serializeAnew(serialized: string, written: string, accepts: (markdown: string) => boolean,
+    byBlocks: () => { text: string; places: BlockPlaces } | null): { text: string; places?: BlockPlaces } {
+    const eol = this.richDefaultNewline;
+    const [anew, plain] = [serialized, this.behindMetadata(splitFrontmatter(serialized).prefix, written)].map(text => withLineEnding(text, eol, this.raw));
+    const checked = settleEmptyParagraphs(anew, anew, eol, accepts);
+    if (checked !== null) return { text: checked };
+    const blocks = byBlocks(), isWhole = (text: string) => haveSameLetters(this.standIns.expand(text), this.standIns.expand(plain));
+    return blocks && isWhole(blocks.text) ? blocks : { text: settleWritten(isWhole(anew) ? anew : plain, eol, () => true) };
+  }
+
+  /** Freshly written Markdown of a block, as it goes into the draft. */
+  private settled(written: string): string {
+    const eol = this.richDefaultNewline;
+    return withLineEnding(settleWritten(written, eol, () => true), eol, this.raw).replace(/[ \t\r\n]+$/, '');
+  }
+
+  /** The Markdown of block `i`. What an edit left as it was in it keeps the spelling it has in `from`. */
+  private writeBlock(after: RichNode, i: number, writer: BlockWriter, from?: { before?: RichNode; draft: string; index?: BlockIndex | null }): string {
+    const block = after.child(i), at = from?.before && from.index && block.type.name !== 'croquill_raw_block' ? oldBlock(from.before, after, i) : undefined;
+    if (at === undefined) return this.settled(this.writeRichBody(fragment(after, i, i + 1)));
+    const { from: start, to, origin } = from!.index!.ranges[at];
+    return writer.whole(writer.serialize(fragment(from!.before!, at, at + 1), fragment(after, i, i + 1), this.standIns.expand(from!.draft.slice(start, to)), origin ?? '', true)
+      .replace(/[ \t\r\n]+$/, ''), block);
+  }
+
+  /** Whether this Markdown reads back as the block, with a paragraph after it. */
+  private reads(text: string, block: RichNode): boolean {
+    const { schema } = block.type, doc = schema.topNodeType.create(null, [block, schema.nodes.paragraph.create(null, schema.text('.'))]);
+    try { return matchesRichDocument(this.parseRich(text + '\n\n.\n'), doc); } catch { return false; }
+  }
+
+  /** Give the new blocks that cannot be read back a stand-in. Whether there are any. */
+  private addStandIns(before: RichNode | undefined, after: RichNode, writer: BlockWriter): boolean {
+    if (this.plainDraft) return false;
+    const known = new Set(before?.content.content), { draft, blockIndex: index } = this;
+    let added = false;
+    after.forEach((block, _offset, i) => {
+      if (known.has(block) || this.standIns.has(block) || writer.readsBack(block)) return;
+      this.standIns.add(block, this.writeBlock(after, i, writer, { before, draft, index }));
+      added = true;
+    });
+    return added;
+  }
+
+  /** Give a new protected list a stand-in when an untouched list right next to it has the same marker. Both
+   * have to keep it, so they are one list in the file. All other blocks can still be checked. */
+  private hideProtectedLists({ before, draft, index }: { before: RichNode; draft: string; index: BlockIndex }, after: RichNode, writer: BlockWriter): void {
+    if (this.plainDraft) return;
+    const known = new Map(before.content.content.map((block, i) => [block, index.ranges[i]]));
+    const markerOf = (block: RichNode | null) => {
+      if (!block || !/^(?:bullet_list|ordered_list|croquill_raw_block)$/.test(block.type.name)) return null;
+      const range = known.get(block);
+      return range ? markerCharacter(this.standIns.expand(draft.slice(range.from, range.to))) : block.type.name === 'croquill_raw_block' ? markerCharacter(String(block.attrs.value)) : null;
+    };
+    after.forEach((block, _offset, i) => {
+      if (known.has(block) || block.type.name !== 'croquill_raw_block' || this.standIns.has(block)) return;
+      const marker = markerOf(block);
+      if (marker && [i - 1, i + 1].some(at => at >= 0 && markerOf(after.maybeChild(at)) === marker)) this.standIns.add(block, this.writeBlock(after, i, writer));
+    });
   }
 
   /** Empty paragraphs are written as marks (src/empty-paragraphs.ts), which parse as such but never reach a file. */
   private writeRichBody(document: RichNode): string {
     return withEmptyParagraphMarks(() => this.inlineRaw!.serialize(() => this.crepe!.editor.action(ctx => ctx.get(serializerCtx)(document))));
+  }
+
+  /** The plain text of a copy with spaces at the edges of its lines: Markdown by the same rules as the
+   * file. Empty for any other copy. Those are left to the clipboard plugin, and so is a text on its own. */
+  private writeCopiedText({ content }: Slice): string {
+    const isText = ({ childCount, firstChild }: Fragment): boolean => childCount === 1 && (firstChild!.isText || isText(firstChild!.content));
+    const doc = content.childCount && !isText(content) ? this.richView().state.doc.type.createAndFill(null, content) : null;
+    const marked = doc && markEdgeSpaces(doc, undefined);
+    if (!marked || marked === doc) return '';
+    const draft = this.crepe!.editor.action(ctx => ctx.get(serializerCtx)(marked));
+    return publishDraft(draft, this.standIns, new Map(this.settledLeads), () => blockRanges(draft)) ?? '';
+  }
+
+  /** Markdown that is rendered as HTML for the clipboard. */
+  private writeCopiedBody(document: RichNode): string {
+    return RESERVED.test(document.textContent) ? this.writeRichBody(document) : writeSpaces(this.writeRichBody(referenceLeads(document)));
   }
 
   /** The whole editor document, without what the editor adds to the file's own blocks. `before` was published as `source`. */
@@ -1005,14 +1405,17 @@ export class MarkdownSurface {
   }
 
   private serializeRichDocument(document: RichNode, input: string, origin: string,
-    written = this.writeWholeBody(document, this.richSnapshot ?? document, this.raw)): string {
+    written = this.writeWholeBody(document, this.richSnapshot ? this.draftedDocument(this.richSnapshot) : document, this.draft)): string {
     // The previous save also covers removal of the last newly inserted <br>.
     const { body: previousBody, prefix } = splitFrontmatter(input);
-    const serialized = preserveRenderedSource(previousBody, preserveTableSource(previousBody, written));
+    const serialized = preserveRenderedSource(previousBody, preserveTableSource(previousBody, written), true);
     const originBody = splitFrontmatter(origin).body;
-    const body = preserveRenderedSource(originBody, preserveEmptyListSource(originBody, preserveTableSource(originBody, serialized)));
-    const separator = prefix && prefix !== '\uFEFF' && !/[\r\n]$/.test(prefix) && body ? '\n\n' : '';
-    return prefix + separator + body;
+    const body = preserveRenderedSource(originBody, preserveEmptyListSource(originBody, preserveTableSource(originBody, serialized)), true);
+    return this.behindMetadata(prefix, body);
+  }
+
+  private behindMetadata(prefix: string, body: string): string {
+    return prefix + (prefix && prefix !== '\uFEFF' && !/[\r\n]$/.test(prefix) && body ? '\n\n' : '') + body;
   }
 
   private replaceSearchMatches(matches: SearchMatch[], replacement: string): SearchReplaceResult {
@@ -1039,12 +1442,13 @@ export class MarkdownSurface {
     const parts = splitFrontmatter(next);
     let parsed: RichNode;
     try {
-      parsed = this.crepe.editor.action(ctx => ctx.get(parserCtx)(parts.body));
+      parsed = this.parseRich(parts.body);
       if (!hasEquivalentMarkdownStructure(next, this.serializeRichDocument(parsed, next, next, this.writeWholeBody(parsed, parsed, next)))) return { ok: false, message: '替换后的结构无法可靠显示，未执行。请在源码模式进行这次替换。' };
     } catch { return { ok: false, message: '替换后的结构无法可靠显示，未执行。' }; }
     const view = this.richView(), old = view.state.doc, oldVersion = String(old.attrs.croquillSourceVersion || '');
     if (!this.richExactSources.size && this.richOriginDocument) this.richExactSources.set(JSON.stringify(this.richOriginDocument.toJSON()), this.richOriginText);
     this.richExactSources.set(JSON.stringify(old.toJSON()), before);
+    this.richExactDrafts.set(JSON.stringify(old.toJSON()), { doc: old, drafted: this.drafted });
     this.richContexts.set(oldVersion, { base: before, origin: this.richOriginDocument, originText: this.richOriginText, notice: this.richNotice });
     const suppressed = this.suppress; this.suppress = true; this.cancelRichTimer();
     try {
@@ -1052,6 +1456,7 @@ export class MarkdownSurface {
       if (view.state.doc.attrs.croquillSourceVersion !== version) return { ok: false, message: '替换会破坏编辑结构，未执行。请检查替换内容。' };
       view.dispatch(closeHistory(view.state.tr));
       const document = view.state.doc;
+      this.drafted = undefined;
       this.raw = next; this.richInput = next; this.richSnapshot = document; this.richOriginDocument = document; this.setOriginText(next); this.blockIndex = this.indexPublished(next, document); this.richContextVersion = version;
       this.richDefaultNewline = /\r\n|\r|\n/.exec(next)?.[0] || '\n';
       this.richNotice = [parts.frontmatter ? '本文含元数据，可在源码模式中编辑' : '', preservedMarkdownBlocks(parts.body).length ? '部分语法以原文块保留，可在源码模式中编辑这些块' : ''].filter(Boolean).join('；') || null;
@@ -1069,12 +1474,14 @@ export class MarkdownSurface {
       return false;
     }
     this.unreliableRich = undefined;
+    this.drafted = undefined; // The new document has only what the file has, also when the same text comes back.
+    this.standIns = new StandIns(text => this.parseRich(text));
     const oldSuppress = this.suppress;
     this.suppress = true;
     try {
       if (this.crepe) await this.crepe.destroy();
       this.options.richRoot.replaceChildren();
-      this.richExactSources.clear(); this.richContexts.clear(); this.richContextVersion = ''; this.richEnterSources = [];
+      this.richExactSources.clear(); this.richExactDrafts.clear(); this.richContexts.clear(); this.richContextVersion = ''; this.richEnterSources = [];
       const parts = splitFrontmatter(this.raw);
       this.richDefaultNewline = /\r\n|\r|\n/.exec(this.raw)?.[0] || '\n';
       this.setOriginText(this.raw);
@@ -1143,6 +1550,7 @@ export class MarkdownSurface {
       crepe.editor.config(ctx => {
         ctx.update(headingKeymap.key, keys => ({ ...keys, DowngradeHeading: { shortcuts: [] } }));
         ctx.update(trailingConfig.key, config => ({ ...config, getNode: state => caretParagraph(config.getNode(state)) }));
+        ctx.update(editorViewOptionsCtx, options => ({ ...options, clipboardTextSerializer: slice => this.writeCopiedText(slice) }));
         configureHtmlBreaks(ctx);
         configureEmptyListItems(ctx);
         configureInlineSource(ctx);
@@ -1156,6 +1564,8 @@ export class MarkdownSurface {
       // them to block boundaries. Keep ProseMirror's native inline/block drops.
       await crepe.editor.remove(dropIndicatorPlugin);
       crepe.editor.use($prose(deferredLayout));
+      await crepe.editor.remove(syncListOrderPlugin);
+      crepe.editor.use($prose(listLabelPlugin));
       await crepe.editor.remove(wrapInHeadingInputRule);
       crepe.editor.use($inputRule(() => new InputRule(/^(#{1,6})\s$/, (state, match, from, to) => {
         const pos = state.doc.resolve(from), heading = state.schema.nodes.heading;
@@ -1219,11 +1629,15 @@ export class MarkdownSurface {
           this.options.onWarning?.('多行或含未转义竖线的原文片段不能放入表格，请在表格外粘贴。');
           return false;
         },
+        appendTransaction: transactions => {
+          this.hasTravelled ||= transactions.some(isHistoryTransaction);
+          return null;
+        },
         props: {
           handleDOMEvents: {
             keydown: (view, event) => this.handleOrderedListEnter(view, event, () => this.handleListIndentKey(view, event) || this.handleBlockBoundaryKey(view, event) || handleHtmlBlockKey(view, event) || handleTocFootnoteKey(view, event) || handleInlineRawKey(view, event) || handleShiftEnterSplit(view, event) || handleHtmlBreakKey(view, event) || handleListHeadingEnter(view, event) || deleteHeadingAttribute(view, event) || handleHeadingStart(view, event) || this.joinIndentedParagraph(view, event) || handleSplitLineBreakEnter(view, event) || handleSourceEnter(view, event) || handleSourceArrow(view, event)),
-            copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
-            cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeRichBody(doc), this.raw),
+            copy: (view, event) => handleRichCopyCut(view, event, doc => this.writeCopiedBody(doc), this.raw),
+            cut: (view, event) => handleRichCopyCut(view, event, doc => this.writeCopiedBody(doc), this.raw),
             paste: (view, event) => {
               if (view.composing || !view.editable || !event.clipboardData) return false;
               if (event.target instanceof Element && event.target.closest('textarea, input, .cm-editor, .croquill-html-source')) return false;

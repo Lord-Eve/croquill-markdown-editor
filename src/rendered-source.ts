@@ -3,6 +3,7 @@ import { parseMarkdownAst } from './markdown-ast';
 import { alertTypeOf } from './alert-types';
 import { isHtmlComment } from './html-comments';
 import { tocMarkerOf } from './document-syntax';
+import { sameSource } from './same-source';
 
 interface SourceNode {
   type: string;
@@ -41,11 +42,14 @@ function hasRenderedSyntax(node: SourceNode, source: string): boolean {
     ['paragraph', 'heading', 'tableCell'].includes(node.type) && /==[^\n]+==/.test(proseOf(node)) ||
     !!node.children?.some(child => hasRenderedSyntax(child, source));
 }
-/** With the document's `tree`, the range takes in the separator after the node. */
+/** With the document's `tree`, the range takes in the separator after the node, but not the
+ * indentation of the next block, which can be another one by now. */
 function range(node: SourceNode, source: string, tree?: SourceNode): { from: number; to: number } | null {
   const from = node.position?.start.offset, end = node.position?.end.offset;
   if (from == null || end == null) return null;
-  return { from, to: tree ? separatorEnd(source, end, tree) : end };
+  const to = tree ? separatorEnd(source, end, tree) : end;
+  const indent = to < source.length ? /[\r\n]([ \t]+)$/.exec(source.slice(end, to))?.[1].length ?? 0 : 0;
+  return { from, to: to - indent };
 }
 
 function containerContext(node: SourceNode, source: string, context: string): string {
@@ -62,8 +66,9 @@ function enqueue(queues: Map<string, SourceQueue>, key: string, node: SourceNode
   else queues.set(key, { nodes: [node], next: 0 });
 }
 
-/** Restore unchanged extension-bearing blocks, including their literal separators. */
-export function preserveRenderedSource(original: string, serialized: string): string {
+/** Restore unchanged extension-bearing blocks, including their literal separators. `verbatim` tells that
+ * `serialized` comes from the editor: inline Markdown is text there, so another spelling is an edit. */
+export function preserveRenderedSource(original: string, serialized: string, verbatim = false): string {
   if (original === serialized) return serialized;
   if (!/==|<!--|\[!|\[\^|\[toc\]/i.test(original) && !hasPlainExtension(original)) return serialized;
   const before = parseMarkdownAst(original), after = parseMarkdownAst(serialized);
@@ -79,7 +84,7 @@ export function preserveRenderedSource(original: string, serialized: string): st
   for (const right of after.children as SourceNode[]) {
     const queue = sources.get(JSON.stringify(semantic(right)));
     const left = queue?.nodes[queue.next++];
-    if (!left || !hasRenderedSyntax(left, original)) continue;
+    if (!left || !hasRenderedSyntax(left, original) || verbatim && !sameSource(left, right, original, serialized)) continue;
     const a = range(left, original, before as SourceNode), b = range(right, serialized, after as SourceNode);
     if (a && b) wholeBlocks.set(right, { ...b, text: original.slice(a.from, a.to) });
   }

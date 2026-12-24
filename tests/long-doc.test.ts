@@ -107,6 +107,8 @@ describe('long document publishing', () => {
     ['卷首\n====\n\n003)   上船\n004)   下船', '下船', 'insert', '卷首\n====\n\n003)   上船\n004)   下船字'],
     ['卷首\n====\n\n003)   上船\n004)   下船', '下船', 'item', '卷首\n====\n\n003)   上船\n004)   下船\n005)   新桨'],
     ['|春|秋|\n|:---|---:|\n|甲|乙|', '乙', 'row', '|春|秋|\n|:---|---:|\n|甲|乙|\n|新|新|'],
+    ['>|春|秋|\n>|:---|---:|\n>|甲|乙|\n>|丙|丁|', '乙', 'row', '>|春|秋|\n>|:---|---:|\n>|甲|乙|\n>|新|新|\n>|丙|丁|'],
+    ['*  项\n\n   |春|秋|\n   |---|---|\n   |甲|乙|\n*  末', '乙', 'row', '*  项\n\n   |春|秋|\n   |---|---|\n   |甲|乙|\n   |新|新|\n*  末'],
     ['>  岸边\n>    空船\n>  灯火', '空船', 'insert', '>  岸边\n>    空船字\n>  灯火'],
     ['~~~~text\r\n岸边\n空船\r灯火\r\n~~~~', '空船', 'insert', '~~~~text\r\n岸边\n空船字\r灯火\r\n~~~~'],
   ])('preserves boundary spelling in %s', async (source, target, action, expected) => {
@@ -184,7 +186,7 @@ describe('long document publishing', () => {
       ['', [], '丁', 400, section(400).replace('>乙400号', '>乙400号\n>\n>丁')],
       ['丙599号', ['Enter'], '', 599, section(599).trimEnd() + '\n\n\n\n\n'],
     ];
-    const { loadParses, results } = await page.evaluate(args => (window as any).checks.emptyParagraphs(...args),
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.keysAndText(...args),
       [sections.join(''), steps.map(([needle, keys, typed]) => [needle, keys, typed])] as const);
     expect(loadParses).toBeGreaterThan(0);
     const expected = [...sections];
@@ -195,4 +197,38 @@ describe('long document publishing', () => {
     });
     expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
   }, 60000);
+
+  // Work order 18: a space at the end of a text, and what is typed after it, stay an edit of that block.
+  it('writes spaces at the end of a text in a long document without reparsing the whole document', async () => {
+    const texts = ['标题', '段落', '列项', '格子'];
+    const section = (i: number, edit = (text: string) => text) => {
+      const [heading, paragraph, item, cell] = texts.map(name => edit(name + i + '号'));
+      return `## ${heading} ##\n\n${paragraph}\n\n* 甲\n* ${item}\n\n|左|右|\n|:-|-:|\n|一|${cell}|\n\n`;
+    };
+    const sections = Array.from({ length: 600 }, (_, i) => section(i)), expected = [...sections];
+    const steps = texts.flatMap((name, k) => [' ', '丙', ' '].map((typed, step) => {
+      const index = 100 + k * 100, needle = name + index + '号';
+      return { needle: step ? '' : needle, typed, index, text: section(index, text => text === needle ? text + [' ', ' 丙', ' 丙 '][step] : text) };
+    }));
+    const { loadParses, results } = await page.evaluate(args => (window as any).checks.keysAndText(...args),
+      [sections.join(''), steps.map(({ needle, typed }) => [needle, [], typed])] as const);
+    expect(loadParses).toBeGreaterThan(0);
+    steps.forEach(({ index, text }, k) => {
+      expected[index] = text;
+      // Every byte outside the edited text stays as it was.
+      expect(results[k].text).toBe(expected.join(''));
+    });
+    expect(results.map((step: { parses: number }) => step.parses)).toEqual(steps.map(() => 0));
+  }, 60000);
+
+  // Whether a space at the start of a paragraph can stay a space depends on the block above it. Only
+  // the edited paragraph has to be looked at again, however many others there are.
+  it('checks the spaces at the start of other paragraphs once', async () => {
+    const type = (count: number) => page.evaluate(count => (window as any).checks.typeBelowIndentedParagraphs(count), count);
+    const [few, many] = [await type(3), await type(300)];
+    const text = Array.from({ length: 300 }, (_, i) => `  第${i}段\n\n`).join('');
+    expect(many.texts).toEqual(['尾\n', '尾字\n', '尾字字\n'].map(end => text + end));
+    expect(few.parses[0]).toBeGreaterThan(0);
+    expect(many.parses).toEqual(few.parses);
+  }, 30000);
 });

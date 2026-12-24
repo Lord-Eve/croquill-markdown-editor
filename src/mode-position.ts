@@ -115,6 +115,12 @@ function collectPmTokens(node: PMNode): PmToken[] {
   return tokens;
 }
 
+/** The editor puts an empty paragraph in front of a list item's first block that is not text. */
+function hasLeadingParagraph(astItem: AstNodeLike | null, pmItem: PMNode): boolean {
+  return astItem?.type === 'listItem' && !!astItem.children?.length && pmItem.childCount === astItem.children.length + 1 &&
+    astItem.children[0].type !== 'paragraph' && isEmptyRichParagraph(pmItem.firstChild);
+}
+
 function verifyTextblockSegments(
   body: string,
   prefixLen: number,
@@ -128,7 +134,8 @@ function verifyTextblockSegments(
 
   const astChildren = astBlock.children ?? [];
   if (astChildren.length === 0) {
-    if (pmNode.content.size === 0) {
+    // Spaces alone are not in the source, whether in an empty paragraph or in a cell.
+    if (/^[ \t]*$/.test(pmNode.textContent) && pmNode.content.content.every(child => child.isText)) {
       return { segments: [], rawEmptyOffset: prefixLen + blockEnd };
     }
     return null;
@@ -139,8 +146,20 @@ function verifyTextblockSegments(
   const lastEnd = astChildren[astChildren.length - 1]?.position?.end?.offset;
   if (firstStart == null || lastEnd == null) return null;
 
-  let rawPos = firstStart;
-  const rawEnd = lastEnd;
+  // The parser leaves out the spaces at the edges of a line. In the source they are next to the text,
+  // unless they had to be written as a reference.
+  const spacesAt = (index: number, edge: RegExp) => {
+    const token = pmTokens[index];
+    return token?.kind === 'text' ? edge.exec(token.text)![0] : '';
+  };
+  /** The start of a line's text at `at`, moved back over the spaces the token begins with. */
+  const lineStart = (at: number, index: number) => {
+    const spaces = spacesAt(index, /^[ \t]*/);
+    return spaces && !body.startsWith(spaces, at) && !/^&#x(?:20|9);/.test(body.slice(at, at + 6)) && body.endsWith(spaces, at) ? at - spaces.length : at;
+  };
+  let rawPos = lineStart(firstStart, 0), rawEnd = lastEnd;
+  const trailing = spacesAt(pmTokens.length - 1, /[ \t]*$/);
+  if (trailing && !body.slice(rawPos, rawEnd).endsWith(trailing) && body.startsWith(trailing, rawEnd)) rawEnd += trailing.length;
 
   // Task list items may include "[x] " in the AST paragraph start before Milkdown strips the marker.
   if (astParent?.type === 'listItem' && typeof astParent.checked === 'boolean' && isFirstChild) {
@@ -154,7 +173,7 @@ function verifyTextblockSegments(
   const segments: InlineSegment[] = [];
   let hasUnmappedInline = false;
 
-  for (const token of pmTokens) {
+  for (const [index, token] of pmTokens.entries()) {
     if (token.kind === 'text') {
       let tIdx = 0;
       const tLen = token.text.length;
@@ -196,7 +215,24 @@ function verifyTextblockSegments(
             continue;
           }
         }
-        return null;
+        // A space written as a reference, or a character with a backslash in front of it so that the
+        // line does not start another block.
+        const reference = token.text[tIdx] === ' ' ? '&#x20;' : token.text[tIdx] === '\t' ? '&#x9;' : null;
+        const written = reference && body.startsWith(reference, rawPos) ? reference.length :
+          body[rawPos] === '\\' && body[rawPos + 1] === token.text[tIdx] ? 1 : 0;
+        if (!written || rawPos + written > rawEnd) return null;
+        if (rawPos > segRawStart) {
+          segments.push({ kind: 'exact', rawFrom: prefixLen + segRawStart, rawTo: prefixLen + rawPos, pmFrom: segPmStart, pmTo: token.pmFrom + tIdx });
+        }
+        const width = written > 1 ? 1 : 0;
+        segments.push({
+          kind: 'gap', rawFrom: prefixLen + rawPos, rawSplitRaw: prefixLen + rawPos + written, rawTo: prefixLen + rawPos + written,
+          pmFrom: token.pmFrom + tIdx, pmTo: token.pmFrom + tIdx + width,
+        });
+        rawPos += written;
+        tIdx += width;
+        segRawStart = rawPos;
+        segPmStart = token.pmFrom + tIdx;
       }
 
       if (rawPos > segRawStart) {
@@ -216,7 +252,7 @@ function verifyTextblockSegments(
       const lineBreak = slice.match(/^((?: {2,}|\\)(?:\r\n?|\n))((?:[ \t]*>[ \t]?)*[ \t]*)/);
       if (lineBreak) {
         const nlLen = lineBreak[1].length;
-        const fullLen = lineBreak[0].length;
+        const fullLen = lineStart(rawPos + lineBreak[0].length, index + 1) - rawPos;
         segments.push({
           kind: 'gap',
           rawFrom: prefixLen + rawPos,
@@ -228,7 +264,7 @@ function verifyTextblockSegments(
         rawPos += fullLen;
         continue;
       }
-      const nextToken = pmTokens[pmTokens.indexOf(token) + 1];
+      const nextToken = pmTokens[index + 1];
       // A physical newline after an inline <br> can be a separate soft-break node.
       const nextStartsNl = (nextToken?.kind === 'break' && nextToken.soft) ||
         (nextToken?.kind === 'text' && /^[\r\n]/.test(nextToken.text));
@@ -252,7 +288,7 @@ function verifyTextblockSegments(
       const softBreak = slice.match(/^(\r\n?|\n)((?:[ \t]*>[ \t]?)*[ \t]*)/);
       if (softBreak) {
         const nlLen = softBreak[1].length;
-        const fullLen = softBreak[0].length;
+        const fullLen = lineStart(rawPos + softBreak[0].length, index + 1) - rawPos;
         segments.push({
           kind: 'gap',
           rawFrom: prefixLen + rawPos,
@@ -380,7 +416,7 @@ export function createSourceSegmentLookup(body: string, prefixLength: number): S
 /** Follow the textblock path without applying mode switching's whole-table selection policy. */
 function segmentsForBlock(body: string, prefixLength: number, ast: AstNodeLike, $pos: ResolvedPos): InlineSegment[] | null {
   for (let depth = 0; depth < $pos.depth; depth++) {
-    const index = $pos.index(depth);
+    const index = $pos.index(depth) - (hasLeadingParagraph(ast, $pos.node(depth)) ? 1 : 0);
     const child = ast.children?.[index];
     const pm = $pos.node(depth + 1);
     if (!child) return null;
@@ -456,10 +492,17 @@ export function buildDocumentAlignment(raw: string, richDoc: PMNode): DocumentAl
         richEnd: child.pos + child.node.nodeSize,
         isTextblock: true,
         canNodeSelect: false,
-        contentSize: 0,
+        contentSize: child.node.content.size,
         rawEmptyOffset: prefixLen + end,
         segments: [],
       });
+    }
+
+    // The first line of a list item whose content is not text. Only the marker is there.
+    if (astParent && hasLeadingParagraph(astParent, pmParent)) {
+      const from = astParent.position!.start.offset!, marker = /^(?:[-*+]|\d{1,9}[.)])([ \t]*)([\r\n]?)/.exec(body.slice(from));
+      const width = marker ? marker[0].length - marker[2].length - (marker[2] ? 0 : marker[1].length) : 0;
+      appendEmptyParagraph(pmChildren.shift()!, from, from + width);
     }
 
     // Empty list items and empty documents have a synthetic paragraph too.
@@ -508,7 +551,7 @@ export function buildDocumentAlignment(raw: string, richDoc: PMNode): DocumentAl
           if (verified?.segments) {
             childBlocks.push(blocks.length);
             blocks.push({
-              rawStart: prefixLen + start,
+              rawStart: Math.min(prefixLen + start, verified.segments[0]?.rawFrom ?? Infinity),
               rawEnd: prefixLen + end,
               richPos: pmPos,
               richEnd: pmPos + pmChild.nodeSize,
@@ -691,9 +734,9 @@ export function mapRawOffsetToRichSelection(
     }
     // A blank line right after an empty paragraph, in the same containers, shows as that paragraph.
     const above = previousAlignedBlock(alignment, 'rawEnd', rawOffset);
-    if (above?.isTextblock && !above.contentSize && alignment.containers.every(container =>
+    if (above?.isTextblock && above.segments && !above.segments.length && alignment.containers.every(container =>
       rawOffset <= container.rawEnd || !container.childBlockIndices.includes(alignment.blocks.indexOf(above)))) {
-      return TextSelection.create(richDoc, above.richPos + 1);
+      return TextSelection.create(richDoc, above.richPos + 1 + above.contentSize);
     }
     // Check if inside a container blank line before picking next or last block.
     for (let c = alignment.containers.length - 1; c >= 0; c--) {
@@ -722,7 +765,7 @@ export function mapRawOffsetToRichSelection(
   }
 
   if (block.segments.length === 0) {
-    return TextSelection.create(richDoc, block.richPos + 1);
+    return TextSelection.create(richDoc, block.richPos + 1 + block.contentSize);
   }
 
   const firstSeg = block.segments[0];
